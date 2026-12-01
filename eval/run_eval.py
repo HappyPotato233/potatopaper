@@ -69,6 +69,7 @@ def disable_web() -> None:
     故同时把 web_search 从 _MCP_TOOLS 摘出，使其回落上面的进程内桩。
     """
     from ai import tools as tools_mod
+    os.environ["LITRADAR_QUICK_WEB"] = "0"   # quick 通道固定补查网络的开关也关掉
     tools_mod._DISPATCH["web_search"] = lambda args, ctx: {
         "ok": True, "brief": "评测设置：跳过网络检索", "data": [], "error": ""}
     tools_mod._MCP_TOOLS = tuple(t for t in tools_mod._MCP_TOOLS if t != "web_search")
@@ -108,6 +109,25 @@ def hit_stats(case: dict, evidence: list[dict]) -> tuple[list, list, float]:
     return hit, miss, rate
 
 
+def prf_stats(case: dict, evidence: list[dict]) -> tuple[int, int, int, float, float, float]:
+    """严格口径 P/R/F1：检索集=库内证据，相关集=expect_citations
+
+    注意：ground truth 只标了「期望文献」，未标注其它同样相关的文献，
+    因此 precision 是可证实下界，不代表检索结果里其余文献真的不相关。
+
+    :return: (命中数, 检索数, 相关数, precision, recall, f1)
+    """
+    expect = [int(i) for i in case.get("expect_citations") or []]
+    # 同一文献可能被多轮检索重复带回，按 id 去重后作为实际检索集
+    ev_ids = list(dict.fromkeys(str(e.get("id", "")) for e in evidence
+                                if e.get("origin") == "library"))
+    hit = [i for i in expect if str(i) in set(ev_ids)]
+    precision = len(hit) / len(ev_ids) if ev_ids else 0.0
+    recall = len(hit) / len(expect) if expect else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    return len(hit), len(ev_ids), len(expect), precision, recall, f1
+
+
 def case_tokens(events: list[dict]) -> int:
     """单题 token 合计（事件区间内所有 LLM 调用的 total_tokens 之和）"""
     return sum((e.get("usage") or {}).get("total_tokens") or 0
@@ -120,11 +140,13 @@ def console_line(case: dict, out: dict, tokens: int) -> str:
     note = st.get("review_notes")
     review = "pass" if (note and note.get("passed")) else ("skip" if not note else "fail")
     hit, _miss, rate = hit_stats(case, out["evidence"])
+    _h, _ret, _exp, p, r, f1 = prf_stats(case, out["evidence"])
     cx_ok = "OK" if st.get("complexity") == case["expect_complexity"] else "!!"
     return (f"  -> complexity={st.get('complexity')}({cx_ok}) routes={out.get('routes')} "
             f"iter={res.get('iteration_count', 0)} review={review} "
             f"evidence={len(out['evidence'])} hit={len(hit)}/{len(case.get('expect_citations') or [])}"
-            f"({rate:.0%}) citations={len(res.get('citations') or [])} tokens={tokens}")
+            f"({rate:.0%}) P={p:.0%} R={r:.0%} F1={f1:.3f} "
+            f"citations={len(res.get('citations') or [])} tokens={tokens}")
 
 
 # ---------- 事件渲染 ----------
@@ -264,7 +286,7 @@ def _config_rows() -> list[str]:
         "MEMORY_TOP_K": retriever_mod.MEMORY_TOP_K,
         "ABSTRACT_SNIPPET": retriever_mod.ABSTRACT_SNIPPET,
         "双路召回": "开" if retriever_mod._vector_recall_enabled() else "关",
-        "quick英文兜底": "开" if rewrite_mod._quick_llm_enabled() else "关",
+        "LLM关键词提取": "开" if getattr(rewrite_mod, "llm_keywords_enabled", lambda: True)() else "关",
         "RRF_K": retriever_mod._rrf_k(),
         "VECTOR_CANDIDATES": retriever_mod.VECTOR_CANDIDATES,
         "向量模型": retriever_mod.vector_mod.MODEL_DIR.name,
@@ -287,7 +309,7 @@ def _config_rows() -> list[str]:
         "  模型  " + p("主链路") + "  " + p("qa_router"),
         "  检索  " + "  ".join(p(k) for k in ("LIBRARY_TOP_K", "LIBRARY_CANDIDATES",
                                              "WEB_TOP_K", "MEMORY_TOP_K", "ABSTRACT_SNIPPET")),
-        "  召回  " + "  ".join(p(k) for k in ("过滤放宽链", "LIKE兜底", "quick英文兜底")),
+        "  召回  " + "  ".join(p(k) for k in ("过滤放宽链", "LIKE兜底", "LLM关键词提取")),
         "  向量  " + "  ".join(p(k) for k in ("双路召回", "RRF_K", "VECTOR_CANDIDATES", "向量模型")),
         "  精排  " + "  ".join(p(k) for k in ("RERANK", "精排查询源")),
         "  规划  " + "  ".join(p(k) for k in ("MAX_ITERATION", "PLAN_MAX_TOKENS",
@@ -322,6 +344,7 @@ def write_record(cases: list[dict], outs: dict, events: list[dict],
         st, res = out["steps"], out["result"]
         note = st.get("review_notes")
         hit, miss, rate = hit_stats(case, out["evidence"])
+        _h, ret_n, exp_n, p, r, f1 = prf_stats(case, out["evidence"])
         cx = st.get("complexity")
         L += ["", "─" * 78,
               f"【{case['id']}】难度={case['difficulty']}   期望档位={case['expect_complexity']}   "
@@ -340,6 +363,8 @@ def write_record(cases: list[dict], outs: dict, events: list[dict],
               f"   证据条数：{len(out['evidence'])}   引用条数：{len(res.get('citations') or [])}",
               f"检索命中率：{len(hit)}/{len(case.get('expect_citations') or [])} ({rate:.0%})   "
               f"命中 id={hit}   未命中 id={miss}",
+              f"精确率={p:.1%}（命中 {_h}/{ret_n} 条库内证据）  召回率={r:.1%}（{_h}/{exp_n}）  "
+              f"F1={f1:.3f}",
               f"本题目 token：{case_tokens(evs)}"]
         for step, tk in _step_token_rows(evs):
             L.append(f"  · 步骤 {step}：{tk} tokens")
@@ -356,15 +381,36 @@ def write_record(cases: list[dict], outs: dict, events: list[dict],
               "应存疑(y/n)=__  应拒答(y/n)=__  备注：__"]
 
     L += ["", sep, "汇总", sep,
-          f"{'题目':<6}{'档位':<8}{'迭代':<6}{'复审':<7}{'证据':<6}{'命中率':<8}{'token':<8}"]
+          f"{'题目':<6}{'档位':<8}{'迭代':<6}{'复审':<7}{'证据':<6}{'命中率':<8}"
+          f"{'P':<7}{'R':<7}{'F1':<7}{'token':<8}"]
+    sums = [0, 0, 0]          # 微平均：命中数 / 检索数 / 相关数
+    macro = [0.0, 0.0, 0.0]   # 宏平均：P / R / F1
     for case, (_m, evs) in zip(cases, groups):
         out, st, res = outs[case["id"]], outs[case["id"]]["steps"], outs[case["id"]]["result"]
         note = st.get("review_notes")
         hit, _x, rate = hit_stats(case, out["evidence"])
+        h, ret_n, exp_n, p, r, f1 = prf_stats(case, out["evidence"])
+        sums[0] += h
+        sums[1] += ret_n
+        sums[2] += exp_n
+        macro[0] += p
+        macro[1] += r
+        macro[2] += f1
         rev = "pass" if (note and note.get("passed")) else ("skip" if not note else "fail")
         L.append(f"{case['id']:<6}{st.get('complexity', ''):<8}{res.get('iteration_count', 0):<6}"
                  f"{rev:<7}"
-                 f"{len(out['evidence']):<6}{f'{rate:.0%}':<8}{case_tokens(evs):<8}")
+                 f"{len(out['evidence']):<6}{f'{rate:.0%}':<8}"
+                 f"{f'{p:.0%}':<7}{f'{r:.0%}':<7}{f'{f1:.3f}':<7}{case_tokens(evs):<8}")
+
+    n = max(len(cases), 1)
+    micro_p = sums[0] / sums[1] if sums[1] else 0.0
+    micro_r = sums[0] / sums[2] if sums[2] else 0.0
+    micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) else 0.0
+    L += ["", "检索指标（P/R/F1 口径：检索集=库内证据，相关集=expect_citations；"
+              "未标注的其它相关文献按不相关计，precision 为下界）",
+          f"  宏平均：P={macro[0] / n:.1%}  R={macro[1] / n:.1%}  F1={macro[2] / n:.3f}",
+          f"  微平均：P={micro_p:.1%}（{sums[0]}/{sums[1]}）  R={micro_r:.1%}（{sums[0]}/{sums[2]}）  "
+          f"F1={micro_f1:.3f}"]
     rows = _agent_token_rows(events)
     L += ["", "各 agent LLM 调用与 token："]
     L += [f"  {a:<16} 调用 {n} 次   in {i} / out {o} / total {t}" for a, n, i, o, t in rows]

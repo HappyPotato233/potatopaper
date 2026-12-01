@@ -201,10 +201,14 @@ _DISPATCH = {
 
 
 def _merge_struct(struct: dict, args: dict) -> dict:
-    """会话检索式 + 工具入参 → 实际检索条件（工具显式入参优先，缺省沿用会话改写结果）"""
+    """会话检索式 + 工具入参 → 实际检索条件（工具显式入参优先，缺省沿用会话改写结果）
+
+    工具传的 keywords 另存 `tool_keywords`，不覆盖改写关键词：词法路优先用工具词，
+    向量路仍用原句，两组词都保留可追溯（v3 回退 / 无工具入参时回落到 keywords）。
+    """
     merged = dict(struct)
     if args.get("keywords"):
-        merged["keywords"] = [k for k in args["keywords"] if isinstance(k, str) and k.strip()]
+        merged["tool_keywords"] = [k for k in args["keywords"] if isinstance(k, str) and k.strip()]
     filters = dict(struct.get("filters") or {"year_from": "", "year_to": "", "sources": [], "cats": []})
     for key in ("year_from", "year_to"):
         if args.get(key):

@@ -35,6 +35,14 @@ def test_enabled_default_on_and_off(monkeypatch):
     assert mcp_client.enabled() is False
 
 
+def test_merge_struct_keeps_rewrite_and_tool_keywords_separate():
+    """工具入参另存 tool_keywords，不覆盖改写关键词（词法路优先工具词）"""
+    merged = tools._merge_struct({"keywords": ["rewrite"]}, {"keywords": ["tool", "word"]})
+
+    assert merged["keywords"] == ["rewrite"]
+    assert merged["tool_keywords"] == ["tool", "word"]
+
+
 def test_library_search_via_mcp(monkeypatch):
     """library_search 走 MCP：user_id / 过滤条件显式入参，brief 与进程内口径逐字一致"""
     box = _capture_call(monkeypatch, [{"id": 1, "title": "t"}])

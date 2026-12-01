@@ -1,5 +1,5 @@
 # 检索 Agent（retriever）：三路检索 + 证据汇总（对齐 AI 方案 §2.4 / §3.1）
-#   library：双路召回（词法 FULLTEXT/LIKE + 向量 bge-large-en-v1.5）→ RRF 融合 → 元数据增强
+#   library：双路召回（词法 FULLTEXT/LIKE + 向量 bge-m3）→ RRF 融合 → 元数据增强
 #   web：外部数据源适配器实时拉取（限速/退避）
 #   memory：历史会话记忆（关键词重叠打分）
 # 定位：确定性检索无 LLM；证据保留原文引用、不加料
@@ -21,11 +21,16 @@ from sources.base import normalize_title
 LIBRARY_TOP_K = 8
 WEB_TOP_K = 6
 MEMORY_TOP_K = 3
+# 问「有哪些/包含/组成/因素」的问句：向量路改用关键词串（整句语义偏泛，实测更差）
+_KEYWORD_DENSE_MARKERS = ("有哪些", "哪些", "包含", "组成", "因素")
 ABSTRACT_SNIPPET = 400  # 证据切片摘要截断长度
 # 召回候选池：与 top_k 解耦（大池召回 → 各路排名 → RRF 融合 → top_k）
 # 只截候选池上限、不按 FULLTEXT 名次预截断，避免中段相关文献在融合前就被丢掉
 LIBRARY_CANDIDATES = 500
 VECTOR_CANDIDATES = 500  # 向量路候选范围上限（同一放宽链 + 同一用户隔离）
+# 词法路选路阈值：库内篇数 ≤500 走 LIKE（子串命中更宽、无分词最小词长限制），
+# 超过 500 走 FULLTEXT（倒排索引，避免 LIKE 全表扫描）
+FULLTEXT_MIN_DOCS = 500
 
 
 # 双路召回开关与 RRF 参数（评测归因用环境变量，缺省开启）
@@ -60,18 +65,73 @@ def search_library(query_struct: dict, top_k: int = LIBRARY_TOP_K,
     # 第二组关键词（quick 通道施事名词派生词集）再召回一次 → 两组名次 RRF 融合（§39 续）
     alt = [k for k in (query_struct.get("alt_keywords") or []) if len(k) >= 2]
     if alt:
-        ranked = _fuse_keyword_sets(ranked, _rank_keywords({**query_struct, "keywords": alt},
-                                                           top_k, user_id, vector_weight))
+        # 第二组词是独立召回集，不再套用第一组的派生词校验（避免重复查库）
+        alt_struct = {**query_struct, "keywords": alt, "tool_keywords": [],
+                      "derived_keywords": []}
+        ranked = _fuse_keyword_sets(ranked, _rank_keywords(alt_struct, top_k, user_id,
+                                                           vector_weight))
 
     # 元数据增强（零 LLM）→ 统一证据结构
     ranked = enhance_meta(ranked[:top_k])
     return [_to_evidence(r, origin="library") for r in ranked]
 
 
+def _terms_in_library(terms: list[str], user_id: int | None = None) -> set[str]:
+    """库内存在性校验：返回在 title/abstract 有字面命中的词（小写）
+
+    词形扩展会产出库里不存在的写法（长全称机械拼出的缩写等），这类词只贡献噪声，
+    检索前剔除。查询失败按「全部存在」处理，避免误删。
+    """
+    found: set[str] = set()
+    for t in terms:
+        where, params = ["(title LIKE %s OR abstract LIKE %s)"], [f"%{t}%", f"%{t}%"]
+        _apply_filters(where, params, {}, user_id=user_id)
+        sql = f"SELECT 1 AS hit FROM papers WHERE {' AND '.join(where)} LIMIT 1"
+        try:
+            with engine.connect() as conn:
+                hit = conn.exec_driver_sql(sql, tuple(params)).first()
+        except Exception:
+            return {x.lower() for x in terms}
+        if hit:
+            found.add(t.lower())
+    return found
+
+
+def _drop_unknown_derived(keywords: list[str], derived: list[str],
+                          user_id: int | None = None) -> list[str]:
+    """剔除库里零命中的扩展词；模型原词不受影响（全被剔除时保底留第一个词）"""
+    if not derived:
+        return keywords
+    known = _terms_in_library(derived, user_id=user_id)
+    drop = {d.lower() for d in derived if d.lower() not in known}
+    kept = [k for k in keywords if k.lower() not in drop]
+    return kept or keywords[:1]
+
+
+def _lexical_keywords(query_struct: dict) -> list[str]:
+    """词法路检索词：默认工具入参（planner 子问题词）优先，缺省用改写关键词
+
+    LITRADAR_LEX_KEYWORDS 用于评测切换：tool（缺省）/ rewrite / union
+    """
+    policy = os.getenv("LITRADAR_LEX_KEYWORDS", "tool")
+    rewrite = list(query_struct.get("keywords") or [])
+    tool = list(query_struct.get("tool_keywords") or [])
+    if policy == "rewrite":
+        kws = rewrite or tool
+    elif policy == "union":
+        kws = list(dict.fromkeys(tool + rewrite)) or rewrite
+    else:                                   # tool：当前基线
+        kws = tool or rewrite
+    return [k for k in kws if len(k) >= 2]
+
+
 def _rank_keywords(query_struct: dict, top_k: int, user_id: int | None,
                    vector_weight: float = 1.0) -> list[dict]:
     """单组关键词的双路召回 + 融合（原 search_library 主体，按关键词集可重复调用）"""
-    keywords = [k for k in (query_struct.get("keywords") or []) if len(k) >= 2]
+    keywords = _lexical_keywords(query_struct)
+    # 扩展词先过库内存活性校验：库里没有的写法（如机械拼出的缩写）只加噪声不加召回
+    keywords = _drop_unknown_derived(keywords, query_struct.get("derived_keywords") or [],
+                                     user_id=user_id)
     # 词法路查询优先取本轮关键词：会话级 query（phrase 模式下即原始中文问句）与全英文语料几乎无交集，
     # 直接用于 BM25 会让排序与检索词无关、top_k 退化为固定集合，把已召回的期望文献挤出
     text = " ".join(keywords) or query_struct.get("query") or ""
@@ -119,14 +179,21 @@ def _fuse_vector(query_struct: dict, filters: dict, ranked_lex: list[dict], top_
 
 
 def _dense_query(query_struct: dict) -> str:
-    """向量路查询文本：英文检索词优先，否则退回会话原始问句
+    """向量路查询文本：多语模型直接用原始问句；英文模型优先英文检索词
 
-    语料为英文、编码器为 bge-large-en：中文问句直接编码会显著退化，
-    故本轮关键词里只要有英文词就优先用关键词串（planner 轮的英文改写词正合此用途）。
+    bge-m3 支持跨语检索，中文整句比关键词串更能表达意图（10 题实测期望文献
+    平均名次 72.6 → 27.0）；bge-en 系列编码中文明显退化，只能用关键词串。
     """
+    raw = (query_struct.get("raw_query") or "").strip()
     kws = [k for k in (query_struct.get("keywords") or []) if len(k) >= 2]
     ascii_kws = [k for k in kws if k.isascii() and any(c.isalpha() for c in k)]
-    return " ".join(ascii_kws) or (query_struct.get("query") or "")
+    if raw and vector_mod.MULTILINGUAL:
+        # 「有哪些/因素/组成」类问句要的是具体部件名，关键词串的向量名次更准
+        # （Q2 核心组件、Q6 影响因素实测：关键词路 2/2、整句路 0/2）
+        if any(m in raw for m in _KEYWORD_DENSE_MARKERS):
+            return " ".join(ascii_kws) or raw
+        return raw
+    return " ".join(ascii_kws) or raw or (query_struct.get("query") or "")
 
 
 def _filter_chain(filters: dict) -> list[dict]:
@@ -144,14 +211,40 @@ def _filter_chain(filters: dict) -> list[dict]:
     return chain
 
 
+def _library_size(user_id: int | None = None) -> int:
+    """库内可检索篇数（按用户隔离）；查询失败按大库处理，保持 FULLTEXT 主路
+
+    只数用户可见范围的篇数，不带年份/来源过滤：选路看的是库规模，
+    不是单次查询的过滤条件（放宽链逐级重试时不应反复换路）。
+    """
+    where, params = ["1=1"], []
+    _apply_filters(where, params, {}, user_id=user_id)
+    sql = f"SELECT COUNT(*) AS n FROM papers WHERE {' AND '.join(where)}"
+    try:
+        with engine.connect() as conn:
+            row = conn.exec_driver_sql(sql, tuple(params)).mappings().first()
+        return int((row or {}).get("n") or 0)
+    except Exception:
+        return FULLTEXT_MIN_DOCS + 1
+
+
 def _search_relaxed(text: str, keywords: list[str], filters: dict, top_k: int,
                     user_id: int | None) -> list[dict]:
-    """按放宽链逐级召回：每级 FULLTEXT →（零命中）LIKE 兜底；任一级有结果即返回"""
+    """按放宽链逐级召回：每级先走主路，零命中再换另一路；任一级有结果即返回
+
+    主路按库规模选：篇数 ≤ FULLTEXT_MIN_DOCS 用 LIKE，超过则用 FULLTEXT。
+    """
     limit = max(LIBRARY_CANDIDATES, top_k * 3)
+    fulltext_first = _library_size(user_id) > FULLTEXT_MIN_DOCS
     for f in _filter_chain(filters):
-        rows = _fulltext_search(text, keywords, f, limit=limit, user_id=user_id)
-        if not rows:
+        if fulltext_first:
+            rows = _fulltext_search(text, keywords, f, limit=limit, user_id=user_id)
+            if not rows:
+                rows = _like_search(text, keywords, f, limit=limit, user_id=user_id)
+        else:
             rows = _like_search(text, keywords, f, limit=limit, user_id=user_id)
+            if not rows:
+                rows = _fulltext_search(text, keywords, f, limit=limit, user_id=user_id)
         if rows:
             return rows
     return []
@@ -213,6 +306,25 @@ def _like_search(text: str, keywords: list[str], filters: dict, limit: int,
         return [dict(r) for r in result.mappings().all()]
 
 
+def list_directions(user_id: int) -> list[dict]:
+    """用户的启用方向（方向归属判断用）：[{id, name, keywords}]，按 id 升序"""
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT id, name, keywords FROM subscriptions"
+            " WHERE user_id = %s AND active = 1 ORDER BY id", (user_id,)).mappings().all()
+    out = []
+    for r in rows:
+        kws = r["keywords"]
+        if isinstance(kws, str):
+            try:
+                kws = json.loads(kws)
+            except json.JSONDecodeError:
+                kws = []
+        out.append({"id": int(r["id"]), "name": r["name"],
+                    "keywords": [str(k) for k in (kws or [])]})
+    return out
+
+
 def _apply_filters(where: list[str], params: list, filters: dict,
                    user_id: int | None = None) -> None:
     """元数据过滤（层1，确定性）：年份 / 来源 / 分类 / 用户隔离（对齐 AI 方案 §3.1）
@@ -224,6 +336,19 @@ def _apply_filters(where: list[str], params: list, filters: dict,
             "id IN (SELECT sp.paper_id FROM subscription_papers sp"
             " JOIN subscriptions s ON s.id = sp.subscription_id WHERE s.user_id = %s)")
         params.append(user_id)
+    if filters.get("subscription_id"):
+        # 方向限定：只在该订阅关联的文献内检索（方向归属由 rewrite.match_direction 判定）
+        sub_id = int(filters["subscription_id"])
+        if user_id:
+            where.append(
+                "id IN (SELECT sp.paper_id FROM subscription_papers sp"
+                " JOIN subscriptions s ON s.id = sp.subscription_id"
+                " WHERE sp.subscription_id = %s AND s.user_id = %s)")
+            params.extend([sub_id, user_id])
+        else:
+            where.append(
+                "id IN (SELECT paper_id FROM subscription_papers WHERE subscription_id = %s)")
+            params.append(sub_id)
     if filters.get("year_from"):
         where.append("YEAR(published_at) >= %s")
         params.append(int(filters["year_from"]))

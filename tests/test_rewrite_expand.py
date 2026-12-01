@@ -7,9 +7,9 @@ from ai import rewrite as rewrite_mod
 
 @pytest.fixture(autouse=True)
 def _clear_cache():
-    rewrite_mod._QUICK_CACHE.clear()
+    rewrite_mod._KEYWORD_CACHE.clear()
     yield
-    rewrite_mod._QUICK_CACHE.clear()
+    rewrite_mod._KEYWORD_CACHE.clear()
 
 
 @pytest.mark.parametrize("kw,expect", [

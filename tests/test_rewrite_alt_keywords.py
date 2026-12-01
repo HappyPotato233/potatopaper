@@ -9,9 +9,9 @@ from ai import rewrite as rewrite_mod
 
 @pytest.fixture(autouse=True)
 def _clear_cache():
-    rewrite_mod._QUICK_CACHE.clear()
+    rewrite_mod._KEYWORD_CACHE.clear()
     yield
-    rewrite_mod._QUICK_CACHE.clear()
+    rewrite_mod._KEYWORD_CACHE.clear()
 
 
 @pytest.mark.parametrize("base,expect", [
@@ -42,12 +42,12 @@ def test_derive_alt_keywords_returns_none_without_label():
         ["GraphRAG", "Graph-based", "Retrieval Augmented Generation"]) is None
 
 
-def test_rewrite_for_quick_exposes_alt_keywords(monkeypatch):
-    """rewrite_for_quick 输出 alt_keywords；复读护栏仍只调一次"""
+def test_extract_keywords_llm_exposes_alt_keywords(monkeypatch):
+    """extract_keywords_llm 输出 alt_keywords；复读护栏仍只调一次"""
     kws = ["Retrieval-Augmented Generation", "Retrieval Module", "Generation Module"]
     monkeypatch.setattr(rewrite_mod, "chat_json",
                         lambda *a, **kw: {"keywords": kws})
-    out = rewrite_mod.rewrite_for_quick("论文中检索增强生成有哪些核心组件？")
+    out = rewrite_mod.extract_keywords_llm("论文中检索增强生成有哪些核心组件？")
     assert out["keywords"] == kws + ["RAG"]      # §43：全称另补一条缩写词
     assert out["alt_keywords"] == ["Retrieval-Augmented Generation", "retriever", "generator"]
 

@@ -1,7 +1,7 @@
-# 向量召回层（dense recall）：本地 bge-large-en-v1.5 编码 + 余弦相似度 + 向量缓存
+# 向量召回层（dense recall）：本地 bge-m3 编码 + 余弦相似度 + 向量缓存
 #   定位：与词法路（MySQL FULLTEXT / LIKE）并行的第二路召回；两路融合在 ai/retriever.py 用 RRF 做
 #   降级：模型目录缺失 / 编码异常 → 返回空列表，主流程回落单路词法召回（失败回退原则）
-#   缓存：data/embedding_cache_bge.npz（文献 id → 文本哈希 + 归一化向量），文本变更即失效重算
+#   缓存：data/embedding_cache_bge_m3.npz（文献 id → 文本哈希 + 归一化向量），文本变更即失效重算
 import hashlib
 import os
 import threading
@@ -10,15 +10,19 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-# 本地模型目录（默认项目根 BAAI/bge-large-en-v1.5，可用环境变量覆盖）
-MODEL_DIR = Path(os.getenv("LITRADAR_EMBEDDING_MODEL") or (ROOT / "BAAI" / "bge-large-en-v1.5"))
+# 本地模型目录（默认项目根 BAAI/bge-m3，可用环境变量覆盖）
+MODEL_DIR = Path(os.getenv("LITRADAR_EMBEDDING_MODEL") or (ROOT / "BAAI" / "bge-m3"))
+# 缓存按模型分开存放：换模型必须换缓存文件，否则旧模型的向量会被静默复用
 CACHE_FILE = Path(os.getenv("LITRADAR_EMBEDDING_CACHE")
-                  or (ROOT / "data" / "embedding_cache_bge.npz"))
+                  or (ROOT / "data" / "embedding_cache_bge_m3.npz"))
 DEVICE = os.getenv("LITRADAR_EMBEDDING_DEVICE", "cpu")
 ENCODE_BATCH = 16
 DOC_CHARS = 1024   # 单篇参与编码的文本长度（title + abstract 截断，控 CPU 编码耗时）
-# bge-en-v1.5 短查询→长文档场景的官方指令前缀（文档侧不加前缀）
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+# 模型能力标记：bge-m3 支持中英跨语检索，可直接编码中文问句；bge-en 系列只适合英文查询
+MULTILINGUAL = "m3" in MODEL_DIR.name.lower()
+# 查询指令前缀：bge-en-v1.5 需要官方英文指令；bge-m3 是自监督多语模型，不加前缀
+QUERY_PREFIX = ("" if MULTILINGUAL
+                else "Represent this sentence for searching relevant passages: ")
 
 _lock = threading.Lock()
 _model = None                                    # SentenceTransformer 实例（惰性加载）
@@ -33,7 +37,10 @@ def available() -> bool:
     """模型是否可用于向量召回（只做廉价探测：本地目录齐备 + 依赖可导入）"""
     if _model is not None:
         return True
-    if not (MODEL_DIR / "config.json").exists() or not (MODEL_DIR / "model.safetensors").exists():
+    if not (MODEL_DIR / "config.json").exists():
+        return False
+    if not ((MODEL_DIR / "model.safetensors").exists()
+            or (MODEL_DIR / "pytorch_model.bin").exists()):
         return False
     try:
         import sentence_transformers  # noqa: F401

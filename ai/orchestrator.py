@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from ai import analysts as analysts_mod
+from ai import chat_guard
 from ai import planner as planner_mod
 from ai import qa_cache
 from ai import retriever as retriever_mod
@@ -26,10 +27,10 @@ from ai import rewrite as rewrite_mod
 from ai import router_agent, summarizer
 from ai import tools as tools_mod
 from ai import trace
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.config import PROJECT_ROOT
-from app.models import Paper, Subscription, SubscriptionPaper
+from app.models import Paper, QaMemory, Subscription, SubscriptionPaper
 from app.session import SessionLocal
 
 # 8 节点（key, label）——对齐详细设计 §3.5 / 前端设计文档 v2 §6.3
@@ -54,6 +55,7 @@ REVIEW_STEPS = [
 
 SESSION_TTL = timedelta(hours=2)   # 会话内存保留时长
 MEMORY_LOOKBACK = 20               # 记忆检索回看的历史会话数
+MEMORY_RETENTION_DAYS = 30         # 记忆表保留/召回窗口（天）
 MAX_ITERATION = 3                  # 全局迭代上限（v4 §4.2 MAX_LOOP=3 / §5.1.3 MAX_ITERATION=3）
 
 # 流水线并发闸门：同时最多 N 条问答/综述在跑，超出部分在后台线程里排队。
@@ -96,7 +98,7 @@ def _qa_queue_timeout() -> float:
 # §43 把权重从 5 收到 1.8、条数 12 放到 14：检索词补进 taxonomy / standard RAG 后词法路
 # 自身也能排到前列，权重过高反而把词法路命中的期望文献（Q3 的 #58）压出去；Q3 的两篇期望
 # 文献本来就一个靠词法、一个靠向量，1.8 是两路都能进前 14 的平衡点（离线八组词集全中）。
-QUICK_LIBRARY_TOP_K = 14
+QUICK_LIBRARY_TOP_K = 8
 QUICK_VECTOR_WEIGHT = 1.8
 
 
@@ -106,6 +108,11 @@ def _quick_vector_weight() -> float:
         return float(os.getenv("LITRADAR_QUICK_VECTOR_WEIGHT", "1.8"))
     except ValueError:
         return QUICK_VECTOR_WEIGHT
+
+
+def _quick_web_enabled() -> bool:
+    """quick 是否补查网络（缺省开启；LITRADAR_QUICK_WEB=0 关闭，评测时关闭以保证可复现）"""
+    return os.getenv("LITRADAR_QUICK_WEB", "1") != "0"
 
 
 _REVIEW_NOTE_KEYS = ("passed", "defects", "suggestions")   # 前端冻结契约字段（对齐详细设计 §3.5）
@@ -122,15 +129,11 @@ if _QA_DB_PATH != ":memory:":
 _PIPELINE_SAVER = SqliteSaver(sqlite3.connect(_QA_DB_PATH, check_same_thread=False))
 
 
-def ask(user_id: int, query: str, mode: str = "phrase", rewrite: bool = True,
-        enable_planner: bool = True) -> str:
-    """发起一次问答：创建会话并启动后台流水线，立即返回 session_id
-
-    :param enable_planner: 是否启用 v4 Planner 主-子编排（默认 true；false 强制 v3 固定流水线）
-    """
-    session_id = uuid.uuid4().hex[:16]
-    session = {
-        "session_id": session_id,
+def _new_session(user_id: int, query: str, mode: str, rewrite: bool,
+                 enable_planner: bool) -> dict:
+    """构造初始会话正文（常规流水线与直答共用，避免字段各写一份后漂移）"""
+    return {
+        "session_id": uuid.uuid4().hex[:16],
         "user_id": user_id,
         "query": query,
         "mode": mode,
@@ -154,8 +157,51 @@ def ask(user_id: int, query: str, mode: str = "phrase", rewrite: bool = True,
         "result": None,
         "finished": False,
         "error": None,
+        "direct_reply": False,      # 是否闲聊/越界直答（跳过全部检索）
+        "direct_kind": None,        # greeting / thanks / capability / offtopic / unsafe
         "created_at": datetime.now(),
     }
+
+
+def _create_direct(user_id: int, query: str, mode: str, canned: dict) -> str:
+    """闲聊 / 越界问题：直答并立即完成
+
+    与常规提问的区别只有一处——不派后台线程：不调上游模型、不检索、不占并发槽位、
+    不写问答缓存和记忆库。会话仍落盘，前端按原协议轮询即可拿到终态。
+    """
+    session = _new_session(user_id, query, mode, rewrite=False, enable_planner=False)
+    session_id = session["session_id"]
+    kind = canned["kind"]
+    detail = "越界问题，仅作提示" if kind == "unsafe" else "闲聊直答，未检索"
+    session["complexity"] = "direct"
+    session["steps"] = [{"key": k, "label": lb, "status": "skipped",
+                         "detail": detail, "thinking": ""} for k, lb in STEPS]
+    session["result"] = {"answer": canned["answer"], "points": canned["points"],
+                         "citations": []}
+    session["direct_reply"] = True
+    session["direct_kind"] = kind
+    session["finished"] = True
+    with _lock:
+        _cleanup_expired()
+        _sessions[session_id] = {"user_id": user_id,
+                                 "created_at": session["created_at"],
+                                 "mode": mode}
+    _seed_pipeline(session)
+    return session_id
+
+
+def ask(user_id: int, query: str, mode: str = "phrase", rewrite: bool = True,
+        enable_planner: bool = True) -> str:
+    """发起一次问答：创建会话并启动后台流水线，立即返回 session_id
+
+    :param enable_planner: 是否启用 v4 Planner 主-子编排（默认 true；false 强制 v3 固定流水线）
+    """
+    # 寒暄 / 问能力 / 闲聊 / 辱骂 / 违禁：直接回固定答案，不检索、不调上游
+    canned = chat_guard.classify(query)
+    if canned:
+        return _create_direct(user_id, query, mode, canned)
+    session = _new_session(user_id, query, mode, rewrite, enable_planner)
+    session_id = session["session_id"]
     with _lock:
         _cleanup_expired()
         _sessions[session_id] = {"user_id": user_id,
@@ -269,11 +315,14 @@ def ask_review(user_id: int, subscription_id: int) -> str:
     return session_id
 
 
-def get_steps(session_id: str) -> dict | None:
-    """轮询多步状态（详细设计 §3.5：8 节点 + 编排字段；正文读 checkpointer）"""
+def get_steps(session_id: str, user_id: int | None = None) -> dict | None:
+    """轮询多步状态（详细设计 §3.5：8 节点 + 编排字段；正文读 checkpointer）
+
+    user_id 不为空时校验会话归属，非本人会话按"不存在"处理。
+    """
     with _lock:
         meta = _sessions.get(session_id)
-    if not meta:
+    if not meta or (user_id is not None and meta.get("user_id") != user_id):
         return None
     s = _load_session(session_id, meta["mode"])
     if not s:
@@ -288,14 +337,19 @@ def get_steps(session_id: str) -> dict | None:
         "loop_counter": s.get("loop_counter", 0),
         "tool_calls": [dict(t) for t in (s.get("tool_calls") or [])],
         "review_notes": s.get("review_notes"),
+        "direct_reply": s.get("direct_reply", False),
+        "direct_kind": s.get("direct_kind"),
     }
 
 
-def get_result(session_id: str) -> dict | None:
-    """拉取最终回答（含引用来源）；未完成时返回 finished=False；综述会话附 sections"""
+def get_result(session_id: str, user_id: int | None = None) -> dict | None:
+    """拉取最终回答（含引用来源）；未完成时返回 finished=False；综述会话附 sections
+
+    user_id 不为空时校验会话归属，非本人会话按"不存在"处理。
+    """
     with _lock:
         meta = _sessions.get(session_id)
-    if not meta:
+    if not meta or (user_id is not None and meta.get("user_id") != user_id):
         return None
     s = _load_session(session_id, meta["mode"])
     if not s:
@@ -314,6 +368,8 @@ def get_result(session_id: str) -> dict | None:
         "iteration_count": s.get("iteration_count", 0),
         "finished": s["finished"],
         "error": s["error"],
+        "direct_reply": s.get("direct_reply", False),
+        "direct_kind": s.get("direct_kind"),
     }
     if s.get("mode") == "review":
         out["subscription_id"] = s.get("subscription_id")
@@ -334,25 +390,44 @@ def get_raw(session_id: str) -> dict | None:
 
 
 def _memory_records(user_id: int, exclude_session: str) -> list[dict]:
-    """记忆检索数据源：该用户近期已完成会话的问答摘要（索引取候选 + checkpointer 读正文）"""
-    with _lock:
-        cand = [(sid, m) for sid, m in _sessions.items()
-                if m["user_id"] == user_id and sid != exclude_session]
-    cand.sort(key=lambda x: x[1]["created_at"], reverse=True)
-    out: list[dict] = []
-    for sid, m in cand:
-        s = _load_session(sid, m["mode"])
-        if not s or not s.get("finished") or not s.get("result"):
-            continue
-        out.append({
-            "session_id": sid,
-            "query": s["query"],
-            "answer": s["result"].get("answer", ""),
-            "points": s["result"].get("points", []),
-        })
-        if len(out) >= MEMORY_LOOKBACK:
-            break
-    return out
+    """记忆检索数据源：该用户近 30 天已完成的问答摘要（读数据库，跨进程/重启可用）"""
+    cutoff = datetime.now() - timedelta(days=MEMORY_RETENTION_DAYS)
+    try:
+        with SessionLocal() as db:
+            rows = db.scalars(select(QaMemory).where(
+                QaMemory.user_id == user_id,
+                QaMemory.session_id != exclude_session,
+                QaMemory.created_at >= cutoff,
+            ).order_by(QaMemory.created_at.desc()).limit(MEMORY_LOOKBACK)).all()
+    except Exception as e:
+        print(f"[orchestrator] 记忆读取失败: {e}")
+        return []
+    return [{"session_id": r.session_id, "query": r.query,
+             "answer": r.answer, "points": list(r.points or [])} for r in rows]
+
+
+def _persist_memory(session: dict) -> None:
+    """问答完成后把摘要写入数据库（供后续提问召回）；报错/空答案不写，并顺带清理过期行"""
+    if session.get("mode") == "review" or session.get("error"):
+        return
+    result = session.get("result") or {}
+    answer = (result.get("answer") or "").strip()
+    if not answer:
+        return
+    cutoff = datetime.now() - timedelta(days=MEMORY_RETENTION_DAYS)
+    try:
+        with SessionLocal() as db:
+            exists = db.scalar(select(QaMemory.id).where(
+                QaMemory.session_id == session["session_id"]))
+            if exists is None:
+                db.add(QaMemory(user_id=session["user_id"],
+                                session_id=session["session_id"],
+                                query=session["query"], answer=answer,
+                                points=list(result.get("points") or [])))
+            db.execute(delete(QaMemory).where(QaMemory.created_at < cutoff))
+            db.commit()
+    except Exception as e:
+        print(f"[orchestrator] 记忆写入失败: {e}")
 
 
 def _cleanup_expired() -> None:
@@ -458,6 +533,7 @@ def _run_pipeline(session: dict) -> None:
         session["finished"] = True
         _safe_update(_PIPELINE_GRAPH, cfg, {"session": session})
         _store_cache(session)   # 正常完成的结果进缓存；失败/空答案自动跳过
+        _persist_memory(session)  # 已完成问答写记忆表（跨重启可召回）
 
 
 # ---------- Planner 闭环子过程 ----------
@@ -667,6 +743,15 @@ def _step_rewrite(session: dict) -> str:
     query_struct = rewrite_mod.rewrite_query(query, mode=mode, enabled=session["rewrite"])
     # 检索路由 + 复杂度分级（规则优先 → LLM 兜底）
     decision = router_agent.route(query, query_struct.get("keywords"))
+    # 方向归属：LLM 判定问句属于用户的哪个方向，命中则把 subscription_id 下推到 SQL 过滤
+    direction_txt = ""
+    if rewrite_mod.direction_routing_enabled():
+        directions = retriever_mod.list_directions(session["user_id"])
+        sub_id = rewrite_mod.match_direction(query, directions)
+        if sub_id:
+            query_struct.setdefault("filters", {})["subscription_id"] = sub_id
+            direction_txt = (f"\n方向："
+                             f"{next(d['name'] for d in directions if d['id'] == sub_id)}")
     session["query_struct"] = query_struct
     session["routes"] = decision["routes"]
     session["complexity"] = decision.get("complexity") or "normal"
@@ -677,7 +762,8 @@ def _step_rewrite(session: dict) -> str:
     _think(session, "rewrite",
            f"判定：{decision['reason']}\n路由：{routes_txt}\n状态：{rew}"
            + (f"\n改写后检索式：{query_struct.get('query') or ''}" if query_struct.get("query") else "")
-           + (f"\n关键词：{keywords}" if keywords else ""))
+           + (f"\n关键词：{keywords}" if keywords else "")
+           + direction_txt)
     return f"{cx_label}｜{routes_txt}｜{rew}｜{decision['reason']}"
 
 
@@ -853,39 +939,14 @@ def _node_rewrite(state: QAGraphState) -> dict:
     return {"session": session, "max_rounds": max_rounds}
 
 
-def _apply_quick_llm_keywords(session: dict) -> None:
-    """quick 通道关键词兜底：正则 bigram → 一次 LLM 英文改写（§35）
-
-    原 quick 只用正则抽词，中文问句切出的碎片词会撞上 MySQL 全文检索 50% 阈值而在词法路零命中。
-    此处仅在「开关开启且本轮未经 LLM 改写」时把关键词来源换成 LLM 英文术语；成功只替换 keywords，
-    失败/关闭则保持正则关键词，不阻断检索。归因文案追加到 rewrite 步骤 detail 尾部（不覆盖原值）。
-    """
-    struct = session.get("query_struct") or {}
-    if struct.get("rewritten"):                 # 本轮已经过 LLM 改写 → 不重复
-        return
-    if not rewrite_mod._quick_llm_enabled():    # 开关关闭 → 保持正则关键词
-        return
-    base = next(s for s in session["steps"] if s["key"] == "rewrite")["detail"]
-    out = rewrite_mod.rewrite_for_quick(session["query"])
-    if out and out.get("keywords"):
-        struct = {**struct, "keywords": list(out["keywords"])}
-        if out.get("alt_keywords"):             # §39 续：施事名词派生词集 → 检索层做第二组召回
-            struct["alt_keywords"] = list(out["alt_keywords"])
-        session["query_struct"] = struct
-        detail = f"{base}｜LLM英文兜底关键词 {len(out['keywords'])} 个"
-        if struct.get("alt_keywords"):
-            detail += f"｜派生词集 {len(struct['alt_keywords'])} 个"
-        _mark(session, "rewrite", "done", detail)
-    else:                                       # 改写失败 → 保留正则关键词
-        _mark(session, "rewrite", "done", f"{base}｜LLM英文兜底失败，保留正则关键词")
-
-
 def _node_quick(state: QAGraphState) -> dict:
     """快速通道（原 _run_quick 函数体，逐字搬运）"""
     session = state["session"]
     _mark(session, "plan", "skipped", "快速通道跳过规划调度")
     _mark(session, "decompose", "skipped", "快速通道跳过规划调度")
-    _apply_quick_llm_keywords(session)          # §35：关键词来源改为一次 LLM 英文改写
+    # quick 固定补查网络：router 未给 web 也补上（LITRADAR_QUICK_WEB=0 时保持原行为）
+    if _quick_web_enabled() and "web" not in (session.get("routes") or []):
+        session["routes"] = list(session.get("routes") or []) + ["web"]
     # §42：quick 只查一轮，放宽证据条数并放大向量路权重
     _run_retrieval_by_routes(session, top_k=QUICK_LIBRARY_TOP_K,
                              vector_weight=_quick_vector_weight())
@@ -930,7 +991,7 @@ def _route_after_review(state: QAGraphState) -> str:
 
 
 def _build_pipeline_graph():
-    """装配并编译统一 QA 流水线图（挂 InMemorySaver）"""
+    """装配并编译统一 QA 流水线图（挂 SqliteSaver 检查点，与综述图共用）"""
     g = StateGraph(QAGraphState)
     g.add_node("rewrite", _node_rewrite)
     g.add_node("quick", _node_quick)

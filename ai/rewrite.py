@@ -1,6 +1,6 @@
 # 查询改写：自由问句 → 结构化检索式（对齐 AI 方案 §2.5）
-# 三形态适配：phrase（短语直接命中）/ paragraph（拆句并发改写）/ strategy（自定义检索式跳过改写）
-# 失败回退：LLM 不可用 / 解析失败 / 校验不通过 → 使用原始 query，不阻断检索
+# 统一取词：phrase / paragraph 的关键词都由 LLM 提取（strategy 是用户自定义检索式，跳过改写）
+# 失败回退：LLM 不可用 / 解析失败 / 校验不通过 → 规则抽词，不阻断检索
 import os
 import re
 
@@ -25,13 +25,13 @@ PROMPT = """把下面的{src_desc}改写为文献检索用 JSON：
 
 用户输入：{query}"""
 
-# quick 通道专用提示词：在通用提示词上追加「按提问类型取具体对象名」的硬约束。
+# phrase / paragraph 共用的 LLM 取词提示词：在通用提示词上追加「按提问类型取具体对象名」的硬约束。
 #   背景（§35 第二轮）：早先版本把示例术语（Retrieval-Augmented Generation / GraphRAG 等）
 #   写死在提示词里，本地 8B 模型会把示例当答案逐字复读——三个 quick 题输出同一组词，
 #   「核心组件」类问句的期望文献因此稳定落榜（文档变更记录 §39.1）。
 #   故此处**不出现任何领域具体术语**，只描述取词规则；示例一律不写，避免再次被复读。
 #   无花括号，可安全参与 .format(src_desc=…, query=…)。
-QUICK_PROMPT = PROMPT + """
+KEYWORD_PROMPT = PROMPT + """
 
 硬性要求（必须遵守）：
 1. keywords 给 3-5 个，互不相同，不要只输出一个缩写词；
@@ -45,7 +45,9 @@ QUICK_PROMPT = PROMPT + """
 5. 全部用英文，不要输出中文关键词。
 6. 若问句问的是某个方法的定义或原理，且该方法名是由另一方法名派生而来（即它是那个方法的变体），
    必须再补一条「原方法的常规做法」作对照，写成 standard <原方法名> 的形式；
-7. 若问句问的是「有哪些 / 组成 / 分几类」，额外补一个综述或分类学视角的英文术语。"""
+7. 若问句问的是「有哪些 / 组成 / 分几类」，额外补一个综述或分类学视角的英文术语；
+8. 若问句涉及的方法名在领域内有通行的缩写或连写写法，keywords 里必须同时给出该通行写法
+   （保持通行大小写），不要只给长全称；不得自行拼接、臆造缩写。"""
 
 
 def rewrite_query(query: str, mode: str = "phrase", enabled: bool = True) -> dict:
@@ -60,8 +62,15 @@ def rewrite_query(query: str, mode: str = "phrase", enabled: bool = True) -> dic
     # strategy：用户自定义检索式，跳过改写，仅解析过滤标签
     if mode == "strategy":
         return _parse_strategy(query)
-    # phrase：短语直接命中，不走 LLM；仅做确定性关键词抽取
-    if mode == "phrase" or not enabled:
+    # 用户明确关闭改写：只用规则词（保留显式 opt-out 语义）
+    if not enabled:
+        return _fallback(query)
+    # phrase：关键词统一走 LLM 提取（与段落同一套提示词与护栏）；失败回退规则词
+    if mode == "phrase":
+        if llm_keywords_enabled():
+            out = extract_keywords_llm(query)
+            if out:
+                return _keyword_struct(out, query)
         return _fallback(query)
     # paragraph：整段问句走 LLM 改写（长段落内部分句由提示词自然覆盖，避免多次调用）
     try:
@@ -73,6 +82,7 @@ def rewrite_query(query: str, mode: str = "phrase", enabled: bool = True) -> dic
                 "query": " ".join(keywords) or query,
                 "rewritten": True,
                 "keywords": keywords,
+                "raw_query": query,
                 "filters": {
                     "year_from": str(struct.get("year_from") or ""),
                     "year_to": str(struct.get("year_to") or ""),
@@ -83,6 +93,23 @@ def rewrite_query(query: str, mode: str = "phrase", enabled: bool = True) -> dic
     except Exception as e:  # LLM 不可用/上游失败 → 回退原始 query（失败回退原则）
         print(f"[rewrite] LLM 改写失败，回退原始 query: {e}")
     return _fallback(query)
+
+
+def _keyword_struct(out: dict, raw_query: str = "") -> dict:
+    """LLM 取词结果 → rewrite_query 统一返回结构（phrase 用；不带年份/来源过滤）"""
+    struct = {
+        "query": " ".join(out["keywords"]),
+        "rewritten": True,
+        "keywords": list(out["keywords"]),
+        "filters": {"year_from": "", "year_to": "", "sources": [], "cats": []},
+    }
+    if raw_query:                    # 原问句留给向量路（多语模型直接编码整句）
+        struct["raw_query"] = raw_query
+    if out.get("alt_keywords"):  # 标签式输出才带第二组词，保持既有返回形状
+        struct["alt_keywords"] = list(out["alt_keywords"])
+    if out.get("derived_keywords"):  # 供检索层做库内存活性校验（噪声词剔除）
+        struct["derived_keywords"] = list(out["derived_keywords"])
+    return struct
 
 
 def _validate(struct: dict | None) -> bool:
@@ -126,12 +153,11 @@ def _parse_strategy(query: str) -> dict:
             "keywords": keywords, "filters": filters}
 
 
-# ---------- quick 通道关键词兜底（规则 bigram → 一次 LLM 英文改写） ----------
-# 背景：quick 路径原仅用正则抽词，中文问句切出的碎片词会撞上 MySQL 全文检索 50% 阈值，
-#   导致词法零命中（见文档变更记录 §32.3）。此处复用 paragraph 提示词，把 quick 的关键词
-#   来源换成 LLM 英文术语，命中率显著提升；失败则回退规则关键词，不阻断检索。
-# 开关：LITRADAR_QUICK_LLM_FALLBACK（默认开，置 0 关闭）
-_QUICK_CACHE: dict[str, list[str]] = {}   # query → 英文关键词（同问句只改一次）
+# ---------- LLM 关键词提取（phrase / paragraph 共用；失败回退规则词） ----------
+# 背景：正则抽词会把中文问句切成碎片词，撞上 MySQL 全文检索 50% 阈值导致词法零命中。
+#   此处统一改为一次 LLM 英文取词，命中率显著提升；失败则回退规则关键词，不阻断检索。
+# 开关：LITRADAR_QUICK_LLM_FALLBACK（沿用旧名，现为全局取词开关；默认开，置 0 关闭）
+_KEYWORD_CACHE: dict[str, list[str]] = {}   # query → 英文关键词（同问句只改一次）
 
 # 复读护栏（§39）：旧提示词把示例术语写死在文本里，模型曾把示例当答案原样输出。
 #   提示词已删除示例，此处保留一道确定性校验：若输出词全部来自旧示例集合、
@@ -148,8 +174,8 @@ _ECHO_RETRY_NOTE = (
 )
 
 
-def _quick_llm_enabled() -> bool:
-    """quick 通道 LLM 关键词兜底开关（默认开）"""
+def llm_keywords_enabled() -> bool:
+    """LLM 关键词提取开关（默认开；关闭后 phrase 退回规则词）"""
     return os.getenv("LITRADAR_QUICK_LLM_FALLBACK", "1") != "0"
 
 
@@ -167,10 +193,10 @@ def _is_prompt_echo(keywords: list[str], query: str) -> bool:
     return not any(p in q for p in _ECHO_PROBE)
 
 
-def _quick_keywords(query: str, prompt: str) -> list[str] | None:
+def _llm_keywords(query: str, prompt: str) -> list[str] | None:
     """调一次 qa_router 取 keywords；LLM 不可用 / 校验不通过 → None
 
-    温度固定为 0：quick 关键词是「问句 → 词」的确定性映射，不需要发挥。
+    温度固定为 0：关键词提取是「问句 → 词」的确定性映射，不需要发挥。
     实测同一问句在默认温度下会换词，个别轮次换成 retrieval mechanism / generated content
     这类泛词，把期望文献压出前 8（Q1 五轮 2/2、2/2、1/2、0/2、2/2）。温度 0 后同一问句
     每次输出完全相同，Q1 稳定 2/2（§40）。
@@ -314,49 +340,62 @@ def _expand_keywords(keywords: list[str]) -> list[str]:
     return out
 
 
-def rewrite_for_quick(query: str) -> dict | None:
-    """quick 通道专用：把问句改写为英文检索关键词
+def _derived_only(base: list[str]) -> list[str]:
+    """扩展新增的词（模型原词之外的部分），供检索层做库内存在性校验"""
+    core = {k.lower() for k in base if isinstance(k, str) and k.strip()}
+    return [k for k in _expand_keywords(base) if k.lower() not in core]
 
-    复用 paragraph 提示词与 qa_router agent，只取 keywords（不接受年份/来源过滤，
-    保持 quick 只走库内词法检索的原语义）。命中缓存直接返回。
-    首次输出若命中复读护栏 → 带纠偏提示重试**一次**；仍复读或校验不通过返回 None，
-    由调用方回退规则关键词（不写缓存，避免把坏结果固化）。
+
+def extract_keywords_llm(query: str) -> dict | None:
+    """统一 LLM 取词：把问句改写为英文检索关键词（phrase / paragraph 共用）
+
+    复用 paragraph 提示词与 qa_router agent，只取 keywords（不接受年份/来源过滤）。
+    命中缓存直接返回。首次输出若命中复读护栏 → 带纠偏提示重试**一次**；仍复读或
+    校验不通过返回 None，由调用方回退规则关键词（不写缓存，避免把坏结果固化）。
     输出里若出现「X Component/Module/Part」归类标签，另派生 `alt_keywords`（对象词+施事名词），
     供检索层做第二组召回并 RRF 融合（§39 续）。
 
     keywords 为**扩展后**的检索词（§43：原词 + 复合词拆形 + 缩写派生）；缓存里仍存模型原词，
-    扩展每次从原词确定性重算，规则调整后不必等缓存过期。
+    扩展每次从原词确定性重算，规则调整后不必等缓存过期。派生词另存 `derived_keywords`，
+    检索层据此做库内存在性校验，剔除库里不存在的噪声词（如长全称机械拼出的缩写）。
 
-    :return: {"keywords": [...], "alt_keywords": [...] | None, "rewritten": True}；失败返回 None
+    :return: {"keywords": [...], "derived_keywords": [...], "alt_keywords": [...] | None,
+              "rewritten": True}；失败返回 None
     """
     query = (query or "").strip()
     if not query:
         return None
-    if query in _QUICK_CACHE:
-        base = list(_QUICK_CACHE[query])
+    if query in _KEYWORD_CACHE:
+        base = list(_KEYWORD_CACHE[query])
         out = {"keywords": _expand_keywords(base), "rewritten": True}
+        derived = _derived_only(base)
+        if derived:
+            out["derived_keywords"] = derived
         alt = _derive_alt_keywords(base)
         if alt:
             out["alt_keywords"] = alt
         return out
-    keywords = _quick_keywords(query, QUICK_PROMPT)
+    keywords = _llm_keywords(query, KEYWORD_PROMPT)
     if keywords and _is_prompt_echo(keywords, query):
-        print("[rewrite] quick 改写疑似复读提示词示例，带纠偏提示重试一次")
-        keywords = _quick_keywords(query, QUICK_PROMPT + _ECHO_RETRY_NOTE)
+        print("[rewrite] 取词疑似复读提示词示例，带纠偏提示重试一次")
+        keywords = _llm_keywords(query, KEYWORD_PROMPT + _ECHO_RETRY_NOTE)
         if keywords and _is_prompt_echo(keywords, query):
-            print("[rewrite] quick 改写重试后仍复读示例，交调用方回退正则关键词")
+            print("[rewrite] 取词重试后仍复读示例，交调用方回退正则关键词")
             return None
     if not keywords:
         return None
-    _QUICK_CACHE[query] = list(keywords)
+    _KEYWORD_CACHE[query] = list(keywords)
     out = {"keywords": _expand_keywords(keywords), "rewritten": True}
+    derived = _derived_only(keywords)
+    if derived:
+        out["derived_keywords"] = derived
     alt = _derive_alt_keywords(keywords)
     if alt:                                     # 无标签式关键词时不带该键（保持既有返回形状）
         out["alt_keywords"] = alt
     return out
 
 
-# ---------- 确定性关键词抽取（phrase 模式 / LLM 失败兜底共用） ----------
+# ---------- 确定性关键词抽取（LLM 失败兜底 / 关闭改写时使用） ----------
 
 _STOPWORDS = {
     "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "一个",
@@ -387,3 +426,71 @@ def extract_keywords(text: str, limit: int = 6) -> list[str]:
             seen.add(t)
             out.append(t)
     return out[:limit]
+
+
+# ---------- 方向归属判断（问句 → 用户的研究方向） ----------
+# 背景：同一用户的多个方向共用一张 papers 表，检索默认取所有订阅的并集，
+#   问 RAG 的问题也会召回多 agent 方向的文献。此处用一次 LLM 判断问句属于哪个方向，
+#   命中则把 subscription_id 下推到 SQL 过滤；判断不了/失败则不过滤（保持原行为）。
+DIRECTION_PROMPT = """判断用户的问句属于下面哪个研究方向，只输出 JSON：
+{{"direction": "方向名"}}
+
+方向列表：
+{directions}
+
+规则：
+1. 只能原样输出列表里的一个方向名，不要自拟或改写；
+2. 问句同时涉及多个方向、或属于跨方向的通用问题时，输出空串；
+3. 不要输出任何解释。
+
+用户问句：{query}"""
+_DIRECTION_CACHE: dict[tuple, str] = {}     # (问句, 方向名单) → 方向名（空串表示不归属）
+
+
+def direction_routing_enabled() -> bool:
+    """方向归属开关（默认开；LITRADAR_DIRECTION_ROUTING=0 关闭，检索退回全方向并集）"""
+    return os.getenv("LITRADAR_DIRECTION_ROUTING", "1") != "0"
+
+
+def match_direction(query: str, directions: list[dict]) -> int | None:
+    """问句 → 研究方向 id；只有一个方向时直接命中，判断不了/失败返回 None
+
+    :param directions: [{"id": 1, "name": "检索增强生成", "keywords": [...]}, ...]
+    """
+    if not directions:
+        return None
+    if len(directions) == 1:
+        return directions[0]["id"]
+    names = tuple(d["name"] for d in directions)
+    key = (query, names)
+    name = _DIRECTION_CACHE.get(key)
+    if name is None:
+        listing = "\n".join(
+            f"- {d['name']}（关键词：{'、'.join(d.get('keywords') or [])}）" for d in directions)
+        try:
+            struct = chat_json("qa_router",
+                               DIRECTION_PROMPT.format(directions=listing, query=query),
+                               system=SYSTEM, max_tokens=256, temperature=0)
+        except Exception as e:              # 上游失败 → 不过滤，按全方向检索
+            print(f"[rewrite] 方向归属判断失败，按全方向检索: {e}")
+            return None
+        name = struct.get("direction") if isinstance(struct, dict) else ""
+        name = (name or "").strip()
+        _DIRECTION_CACHE[key] = name
+    return _match_direction_name(name, directions)
+
+
+def _match_direction_name(name: str, directions: list[dict]) -> int | None:
+    """模型输出的方向名 → id；容忍「方向名（RAG）」这类括号补充"""
+    want = _norm_direction(name)
+    if not want:
+        return None
+    for d in directions:
+        if _norm_direction(d["name"]) == want:
+            return d["id"]
+    return None
+
+
+def _norm_direction(name: str) -> str:
+    """去掉括号补充与空白，只留方向名主体"""
+    return re.sub(r"（[^）]*）|\([^)]*\)|\s+", "", name or "").strip()

@@ -74,19 +74,11 @@ def stub(monkeypatch):
         "analyst_calls": [],        # run_analysts 每次被调用的 enable_list（补跑断言用）
         "analyst_result": {},       # run_analysts 桩返回的视角-文本字典（空则空 dict）
         "synth_calls": 0,           # summarize 被调用次数（汇总前移后按轮计数）
-        "quick_calls": 0,           # rewrite_for_quick 被调用次数（quick 英文关键词兜底）
-        "quick_keywords": None,     # 桩返回的英文关键词（None → 改写失败，退回正则）
     }
 
     def fake_rewrite(query, mode="phrase", enabled=True):
         return {"query": query, "rewritten": False, "keywords": ["attention"],
                 "filters": {"year_from": "", "year_to": "", "sources": [], "cats": []}}
-
-    def fake_quick(query):
-        """quick 通道 LLM 英文关键词兜底桩：board["quick_keywords"] 非空则视为改写成功"""
-        board["quick_calls"] += 1
-        kws = board["quick_keywords"]
-        return {"keywords": list(kws), "rewritten": True} if kws else None
 
     def fake_route(question, keywords=None):
         return {"routes": board["routes"], "keywords": keywords or [],
@@ -117,7 +109,6 @@ def stub(monkeypatch):
         return {"answer": "回答正文", "points": ["要点1"], "citations": []}
 
     monkeypatch.setattr(orchestrator.rewrite_mod, "rewrite_query", fake_rewrite)
-    monkeypatch.setattr(orchestrator.rewrite_mod, "rewrite_for_quick", fake_quick)
     monkeypatch.setattr(orchestrator.router_agent, "route", fake_route)
     monkeypatch.setattr(orchestrator.planner_mod, "plan", fake_plan)
     monkeypatch.setattr(orchestrator.tools_mod, "execute", fake_execute)
@@ -145,7 +136,7 @@ def test_quick_path_skips_planner_and_reviewer(stub):
     assert _step(s, "review")["detail"] == "快速通道跳过复审校验"
     assert _step(s, "library")["status"] == "done"
     assert _step(s, "library")["detail"] == "命中 2 条"
-    assert _step(s, "web")["status"] == "skipped" and _step(s, "web")["detail"] == "本次未调度"
+    assert _step(s, "web")["status"] == "done" and _step(s, "web")["detail"] == "命中 2 条"
     assert _step(s, "summarize")["status"] == "done"
     assert stub["review_calls"] == 0
     assert stub["synth_calls"] == 1
@@ -168,7 +159,7 @@ def test_normal_path_passes_in_one_round(stub):
     assert s["error"] is None and s["finished"] is True
     assert s["planner_fallback"] is False
     assert s["iteration_count"] == 1 and s["loop_counter"] == 1
-    assert _step(s, "plan")["detail"] == "第 1/1 轮｜规划说明"
+    assert _step(s, "plan")["detail"] == "第 1/2 轮｜规划说明"
     assert _step(s, "decompose")["detail"] == "单步任务，无需拆解"
     assert _step(s, "library")["detail"] == "累计证据 2 条"
     assert _step(s, "review")["status"] == "done" and _step(s, "review")["detail"] == "复审通过"
@@ -181,20 +172,20 @@ def test_normal_path_passes_in_one_round(stub):
     assert stub["review_calls"] == 1
 
 
-# ---------- ③ normal · 复审未过（达 max_rounds=1 强制结束） ----------
+# ---------- ③ normal · 复审未过（达 max_rounds=2 强制结束） ----------
 
 def test_normal_path_iteration_limit(stub):
-    stub["plans"] = [_plan()]
-    stub["reviews"] = [False]
+    stub["plans"] = [_plan(), _plan()]
+    stub["reviews"] = [False, False]
     s = _make_session()
     orchestrator._run_pipeline(s)
 
     assert s["error"] is None
     assert s["iteration_limit"] is True
-    assert s["iteration_count"] == 1 and s["loop_counter"] == 1
-    assert "达到迭代上限（1 轮），强制结束" in s["planner_notes"]
-    assert stub["review_calls"] == 1
-    assert stub["synth_calls"] == 1                       # 单轮：summarize 节点出草稿 1 次
+    assert s["iteration_count"] == 2 and s["loop_counter"] == 2
+    assert "达到迭代上限（2 轮），强制结束" in s["planner_notes"]
+    assert stub["review_calls"] == 2
+    assert stub["synth_calls"] == 2                       # 每轮各出一次草稿
     assert "分析已达到轮次上限" in s["result"]["answer"]   # 迭代告警前缀
     assert _step(s, "summarize")["status"] == "done"
 
@@ -298,7 +289,7 @@ def test_first_round_planner_unavailable(stub):
 def test_review_abnormal_skips_qa(stub):
     stub["plans"] = [_plan()]
     stub["reviewer_ok"] = False                 # 桩件控制板：run_reviewer 返回 ok=False
-    s = _make_session()                         # normal 档（max_rounds=1）
+    s = _make_session()                         # normal 档（max_rounds=2）
     orchestrator._run_pipeline(s)
 
     assert s["review_notes"] is None
@@ -306,9 +297,9 @@ def test_review_abnormal_skips_qa(stub):
     assert _step(s, "review")["status"] == "failed"
     assert _step(s, "review")["detail"] == "复审异常，跳过质检（未经过完整复审质检）"
     assert s["iteration_limit"] is True
-    assert "达到迭代上限（1 轮），强制结束" in s["planner_notes"]
-    assert s["iteration_count"] == 1
-    assert stub["review_calls"] == 1
+    assert "达到迭代上限（2 轮），强制结束" in s["planner_notes"]
+    assert s["iteration_count"] == 2
+    assert stub["review_calls"] == 2
 
 
 # ---------- ⑩ deep · 重试轮规划失败（spec §4.4 #10；改后 plan_degraded → summarize → review） ----------
@@ -429,7 +420,8 @@ def test_backfill_keeps_steps_and_review_notes_contract(stub):
 
     out = orchestrator.get_steps("backfill-steps")
     assert set(out) == {"session_id", "query", "mode", "complexity", "steps",
-                        "finished", "loop_counter", "tool_calls", "review_notes"}
+                        "finished", "loop_counter", "tool_calls", "review_notes",
+                        "direct_reply", "direct_kind"}
     assert set(out["review_notes"]) == {"passed", "defects", "suggestions"}
     assert "need_analysts" not in out["review_notes"]
     assert out["finished"] is True
@@ -536,7 +528,8 @@ def test_get_steps_maps_from_get_state(stub):
     orchestrator._run_pipeline(s)
     out = orchestrator.get_steps("steps-1")
     assert set(out) == {"session_id", "query", "mode", "complexity", "steps",
-                        "finished", "loop_counter", "tool_calls", "review_notes"}
+                        "finished", "loop_counter", "tool_calls", "review_notes",
+                        "direct_reply", "direct_kind"}
     assert out["finished"] is True and out["loop_counter"] == 1
 
 
@@ -552,8 +545,8 @@ def test_ttl_cleanup_deletes_thread(stub):
     assert orchestrator.get_steps("ttl-1") is None
 
 
-def test_memory_records_from_checkpointer(stub):
-    """_memory_records 从 checkpointer 读已完成会话"""
+def test_memory_records_from_db(stub):
+    """_memory_records 从数据库读已完成问答（跨重启可用）"""
     stub["plans"] = [_plan()]
     stub["reviews"] = [True]
     for sid in ("mem-1", "mem-2"):
@@ -642,77 +635,26 @@ def test_history_frames_available_for_replay(stub):
     assert len(frames) >= 6                       # seed/rewrite/plan/execute_tools/review/finalize/终态
 
 
-# ---------- quick 通道 LLM 英文关键词兜底（§35：quick 正则关键词 → 一次 LLM 英文改写） ----------
+# ---------- 关键词提取已前移到 rewrite 节点（quick 不再二次取词） ----------
 
-def test_quick_llm_fallback_disabled_keeps_rule_keywords(stub, monkeypatch):
-    """开关关闭 → 不调 LLM，沿用正则关键词（detail 不追加兜底文案）"""
-    monkeypatch.setenv("LITRADAR_QUICK_LLM_FALLBACK", "0")
+def test_quick_path_does_not_rewrite_again(stub, monkeypatch):
+    """quick 节点不重复调 LLM 取词：关键词由 rewrite 节点统一产出"""
     stub["complexity"] = "quick"
-    stub["quick_keywords"] = ["english", "keywords"]
+    calls: list[str] = []
+    monkeypatch.setattr(orchestrator.rewrite_mod, "extract_keywords_llm",
+                        lambda query: calls.append(query))
+
     s = _make_session()
     orchestrator._run_pipeline(s)
 
-    assert stub["quick_calls"] == 0
+    assert calls == []
     assert s["query_struct"]["keywords"] == ["attention"]
-    assert _step(s, "rewrite")["detail"] == "快速通道｜library｜原始问句｜测试桩"
     assert s["finished"] is True and s["error"] is None
 
 
-def test_quick_llm_fallback_replaces_keywords(stub, monkeypatch):
-    """开关开启 + 改写成功 → 检索用英文关键词，rewrite detail 标注兜底个数"""
-    stub["complexity"] = "quick"
-    stub["quick_keywords"] = ["attention mechanism", "transformer"]
-    seen: list[dict] = []
-
-    def capture(struct, **k):
-        seen.append(struct)
-        return stub["evidence"]
-
-    monkeypatch.setattr(orchestrator.retriever_mod, "search_library", capture)
-    s = _make_session()
-    orchestrator._run_pipeline(s)
-
-    assert stub["quick_calls"] == 1
-    assert seen and seen[0]["keywords"] == ["attention mechanism", "transformer"]
-    assert _step(s, "rewrite")["detail"].endswith("｜LLM英文兜底关键词 2 个")
-    assert _step(s, "library")["detail"] == "命中 2 条"
-    assert s["finished"] is True
-
-
-def test_quick_llm_fallback_failure_keeps_rule_keywords(stub):
-    """改写失败（桩返回 None）→ 保留正则关键词，链路不中断"""
-    stub["complexity"] = "quick"
-    stub["quick_keywords"] = None
-    s = _make_session()
-    orchestrator._run_pipeline(s)
-
-    assert stub["quick_calls"] == 1
-    assert s["query_struct"]["keywords"] == ["attention"]
-    assert _step(s, "rewrite")["detail"].endswith("｜LLM英文兜底失败，保留正则关键词")
-    assert s["error"] is None and s["finished"] is True
-
-
-def test_quick_llm_fallback_keeps_filters_and_query(stub, monkeypatch):
-    """只换 keywords：filters / query 逐字保留（保护向量路 _dense_query 与检索层 query 回退）"""
-    stub["complexity"] = "quick"
-    stub["quick_keywords"] = ["english term"]
-    frozen = {"year_from": "2023", "year_to": "", "sources": ["arXiv"], "cats": []}
-    monkeypatch.setattr(orchestrator.rewrite_mod, "rewrite_query",
-                        lambda query, mode="phrase", enabled=True: {
-                            "keywords": ["x"], "query": "原始问句", "rewritten": False,
-                            "filters": dict(frozen)})
-    s = _make_session()
-    orchestrator._run_pipeline(s)
-
-    assert s["query_struct"]["keywords"] == ["english term"]
-    assert s["query_struct"]["filters"] == frozen
-    assert s["query_struct"]["query"] == "原始问句"
-
-
 def test_quick_path_relaxes_topk_and_vector_weight(stub, monkeypatch):
-    """§42/§43：quick 检索放宽到 14 条、向量路权重 1.8（单轮检索，靠这一步提召回）"""
+    """§42/§43：quick 单轮检索，向量路权重 1.8；库内证据截到 8 条（控证据体积、提精度）"""
     stub["complexity"] = "quick"
-    stub["quick_keywords"] = ["rag", "retriever"]
     calls: list[dict] = []
 
     def capture(struct, **k):
@@ -722,7 +664,7 @@ def test_quick_path_relaxes_topk_and_vector_weight(stub, monkeypatch):
     monkeypatch.setattr(orchestrator.retriever_mod, "search_library", capture)
     orchestrator._run_pipeline(_make_session())
 
-    assert calls and calls[0]["top_k"] == orchestrator.QUICK_LIBRARY_TOP_K == 14
+    assert calls and calls[0]["top_k"] == orchestrator.QUICK_LIBRARY_TOP_K == 8
     assert calls[0]["vector_weight"] == orchestrator.QUICK_VECTOR_WEIGHT == 1.8
 
 
@@ -739,92 +681,3 @@ def test_fallback_path_keeps_default_retrieval_params(stub, monkeypatch):
 
     assert calls and calls[0]["top_k"] == orchestrator.retriever_mod.LIBRARY_TOP_K == 8
     assert calls[0]["vector_weight"] == 1.0
-
-
-def test_quick_guard_skips_when_already_rewritten(stub, monkeypatch):
-    """守卫：本轮已经过 LLM 改写（rewritten=True）→ 不重复改写"""
-    stub["complexity"] = "quick"
-    stub["quick_keywords"] = ["should not be used"]
-    monkeypatch.setattr(orchestrator.rewrite_mod, "rewrite_query",
-                        lambda query, mode="phrase", enabled=True: {
-                            "keywords": ["llm kw"], "query": "llm kw", "rewritten": True,
-                            "filters": {"year_from": "", "year_to": "", "sources": [], "cats": []}})
-    s = _make_session(mode="paragraph")
-    orchestrator._run_pipeline(s)
-
-    assert stub["quick_calls"] == 0
-    assert s["query_struct"]["keywords"] == ["llm kw"]
-
-
-def test_quick_llm_fallback_isolated_from_other_paths(stub):
-    """隔离：normal / fallback 路径不得触发 quick 兜底"""
-    stub["quick_keywords"] = ["english", "term"]
-    stub["plans"] = [_plan()]
-    stub["reviews"] = [True]
-    s = _make_session()
-    orchestrator._run_pipeline(s)
-    assert stub["quick_calls"] == 0
-    assert _step(s, "library")["detail"] == "累计证据 2 条"
-
-    fb = _make_session(session_id="fb-1", enable_planner=False)
-    orchestrator._run_pipeline(fb)
-    assert stub["quick_calls"] == 0
-    assert fb["planner_fallback"] is True
-
-
-def test_rewrite_for_quick_caches_by_query(monkeypatch):
-    """真函数级：同一问句只改写一次（模块级缓存命中，不再重复调 LLM）"""
-    from ai import rewrite as rewrite_mod
-    rewrite_mod._QUICK_CACHE.clear()
-    calls: list[str] = []
-
-    def fake_chat_json(agent_key, prompt, **kw):
-        calls.append(agent_key)
-        return {"keywords": ["cached kw"], "year_from": "", "year_to": "", "sources": [], "cats": []}
-
-    def fake_rewrite(query, mode="phrase", enabled=True):
-        return {"query": query, "rewritten": False, "keywords": ["attention"],
-                "filters": {"year_from": "", "year_to": "", "sources": [], "cats": []}}
-
-    def fake_route(question, keywords=None):
-        return {"routes": ["library"], "keywords": keywords or [], "confidence": 0.9,
-                "reason": "测试桩", "complexity": "quick"}
-
-    monkeypatch.setattr(rewrite_mod, "chat_json", fake_chat_json)
-    monkeypatch.setattr(orchestrator.rewrite_mod, "rewrite_query", fake_rewrite)
-    monkeypatch.setattr(orchestrator.router_agent, "route", fake_route)
-    monkeypatch.setattr(orchestrator.retriever_mod, "search_library", lambda *a, **k: [_ev(1), _ev(2)])
-    monkeypatch.setattr(orchestrator.summarizer, "synthesize",
-                        lambda q, e, a=None: {"answer": "A", "points": [], "citations": []})
-
-    s1 = _make_session(session_id="cache-1")
-    orchestrator._run_pipeline(s1)
-    s2 = _make_session(session_id="cache-2")
-    orchestrator._run_pipeline(s2)
-
-    assert calls == ["qa_router"]                       # 第二次命中缓存，未再调 LLM
-    assert s1["query_struct"]["keywords"] == ["cached kw"]
-    assert s2["query_struct"]["keywords"] == ["cached kw"]
-    rewrite_mod._QUICK_CACHE.clear()
-
-
-def test_rewrite_for_quick_uses_hardened_prompt(monkeypatch):
-    """提示词强化（§35 迭代）：quick 改写提示词须含「多个英文短语」硬约束，且只取 keywords"""
-    from ai import rewrite as rewrite_mod
-    rewrite_mod._QUICK_CACHE.clear()
-    seen: list[str] = []
-
-    def fake_chat_json(agent_key, prompt, **kw):
-        seen.append(prompt)
-        return {"keywords": ["Retrieval-Augmented Generation", "Large Language Models"],
-                "year_from": "", "year_to": "", "sources": [], "cats": []}
-
-    monkeypatch.setattr(rewrite_mod, "chat_json", fake_chat_json)
-    out = rewrite_mod.rewrite_for_quick("论文里说的 RAG 是什么？")
-
-    # §43：全称补齐缩写词（RAG / LLM），扩展词并入 keywords 供两路召回共用
-    assert out == {"keywords": ["Retrieval-Augmented Generation", "Large Language Models",
-                                "RAG", "LLM"], "rewritten": True}
-    assert len(seen) == 1 and "硬性要求" in seen[0] and "3-5 个" in seen[0]
-    assert "standard <原方法名>" in seen[0] and "综述或分类学" in seen[0]
-    rewrite_mod._QUICK_CACHE.clear()
