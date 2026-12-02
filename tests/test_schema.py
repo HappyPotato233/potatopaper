@@ -18,12 +18,22 @@ def test_all_tables_exist(engine):
 def test_papers_indexes_and_fulltext(engine):
     """用例1：papers 索引/唯一键齐全；ngram 全文索引存在"""
     names = {i["name"] for i in inspect(engine).get_indexes("papers")}
-    assert {"uk_papers_external", "uk_papers_source_ext", "idx_papers_source",
+    assert {"uk_papers_external", "uk_papers_source_ext", "idx_papers_source_pub",
             "idx_papers_published", "ft_papers_text"} <= names
+    # 单列 source 索引已被 (source, published_at) 的最左前缀覆盖
+    assert "idx_papers_source" not in names
     with engine.connect() as conn:
         ddl = conn.exec_driver_sql("SHOW CREATE TABLE papers").fetchone()[1]
     # MySQL 8 回显为 /*!50100 WITH PARSER `ngram` */（解析器名带反引号），去反引号后比对
     assert "FULLTEXT" in ddl and "WITH PARSER ngram" in ddl.replace("`", "")
+
+
+def test_task_logs_indexes(engine):
+    """日志分页索引：subscription/status + started_at 联合索引存在，单列 status 已移除"""
+    names = {i["name"] for i in inspect(engine).get_indexes("task_logs")}
+
+    assert {"idx_logs_sub_started", "idx_logs_status_started"} <= names
+    assert "idx_logs_status" not in names
 
 
 def test_foreign_keys_exist(engine):

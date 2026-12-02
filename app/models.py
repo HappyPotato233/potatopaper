@@ -71,7 +71,9 @@ class Paper(Base):
     __table_args__ = (
         UniqueConstraint("external_id", name="uk_papers_external"),
         UniqueConstraint("source", "external_id", name="uk_papers_source_ext"),
-        Index("idx_papers_source", "source"),
+        # 来源+时间联合索引：覆盖「来源过滤 + 按发布时间排序」；最左前缀已覆盖 source，
+        # 故不再保留单列 idx_papers_source
+        Index("idx_papers_source_pub", "source", "published_at"),
         Index("idx_papers_published", "published_at"),
         # ngram 全文索引（生成 DDL：FULLTEXT ... WITH PARSER ngram）
         Index("ft_papers_text", "title", "abstract",
@@ -132,7 +134,10 @@ class TaskLog(Base):
     __table_args__ = (
         Index("idx_logs_task", "task_id"),
         Index("idx_logs_kind", "kind"),
-        Index("idx_logs_status", "status"),
+        # 日志分页按 started_at 倒序，且常用 subscription_id/status 过滤：
+        # 联合索引（等值列在前 + 排序列在后）；status 的最左前缀覆盖原单列索引
+        Index("idx_logs_sub_started", "subscription_id", "started_at"),
+        Index("idx_logs_status_started", "status", "started_at"),
         TABLE_KW,
     )
 
