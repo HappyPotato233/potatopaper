@@ -9,15 +9,15 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.config import settings
-from app.models import (AgentModel, Base, LlmModel, Paper, Setting, Subscription,
-                        SubscriptionPaper, TaskLog, User)
+from app.models import (AgentModel, Base, Domain, LlmModel, Paper, PaperDomain,
+                        QaMemory, Setting, Subscription, SubscriptionPaper, TaskLog, User)
 from app.session import make_url
 
 TEST_DB = os.getenv("TEST_MYSQL_DATABASE", "literature_radar_test")
 
 # 清表顺序（先关联表后主表；同时关了外键检查，顺序其实无所谓）
-_CLEAN_ORDER = [SubscriptionPaper, TaskLog, AgentModel, LlmModel,
-                Subscription, Setting, Paper, User]
+_CLEAN_ORDER = [PaperDomain, Domain, SubscriptionPaper, TaskLog, AgentModel, LlmModel,
+                Subscription, Setting, Paper, QaMemory, User]
 
 
 @pytest.fixture(scope="session")
@@ -29,7 +29,7 @@ def test_db_name() -> str:
 
 @pytest.fixture(scope="session")
 def engine(test_db_name):
-    """会话级：建测试库 → 用 create_all 建 8 张表（不依赖人工预建）"""
+    """会话级：建测试库 → 用 create_all 建全部表（不依赖人工预建）"""
     server = create_engine(make_url(None))
     try:
         with server.begin() as conn:
@@ -62,4 +62,13 @@ def _clean(engine):
         for model in _CLEAN_ORDER:
             conn.execute(text(f"TRUNCATE TABLE `{model.__tablename__}`"))
         conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _memory_db(engine, monkeypatch):
+    """问答记忆读写统一走测试库，避免测试期间写进生产库"""
+    from ai import orchestrator as orch
+    monkeypatch.setattr(orch, "SessionLocal", sessionmaker(
+        bind=engine, autoflush=False, expire_on_commit=False))
     yield

@@ -9,6 +9,7 @@ import httpx
 from sources.base import PaperRecord, SourceAdapter, fetch_with_backoff
 
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+ARXIV_NS = {**ATOM_NS, "arxiv": "http://arxiv.org/schemas/atom"}
 API_URL = "https://export.arxiv.org/api/query"  # 强制 https（http 会 301）
 
 
@@ -55,6 +56,11 @@ class ArxivAdapter(SourceAdapter):
                 continue
             ext_id = f"arxiv:{m.group(1)}"
             published = entry.findtext("atom:published", "", ATOM_NS)[:10]  # YYYY-MM-DD
+            # 分类标签：primary_category 为主分类，categories 为全部标签（供领域归属使用）
+            primary_el = entry.find("arxiv:primary_category", ARXIV_NS)
+            primary_category = primary_el.get("term") if primary_el is not None else ""
+            categories = [c.get("term") for c in entry.findall("atom:category", ATOM_NS)
+                          if c.get("term")]
             authors = [
                 _clean_text(a.findtext("atom:name", "", ATOM_NS))
                 for a in entry.findall("atom:author", ATOM_NS)
@@ -73,7 +79,8 @@ class ArxivAdapter(SourceAdapter):
                 journal=journal_ref,
                 published_at=published or None,
                 url=entry_id,
-                raw_meta={"api": "arxiv"},
+                raw_meta={"api": "arxiv", "primary_category": primary_category,
+                          "categories": categories},
             ))
         return records
 

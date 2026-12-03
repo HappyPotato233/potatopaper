@@ -1,4 +1,4 @@
-# 数据模型层：8 张表的 ORM 模型（表结构唯一权威，替代 app/schema.sql）
+# 数据模型层：9 张表的 ORM 模型（表结构唯一权威，替代 app/schema.sql）
 # 对齐《详细设计文档.md》§2；索引/唯一键/外键名沿用现状，保证生成的 DDL 与存量库逐字一致
 from datetime import date, datetime
 
@@ -212,3 +212,66 @@ class Setting(Base):
     sources: Mapped[list] = mapped_column(JSON, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
                                                  server_default=TS_UPDATED)
+
+
+class Domain(Base):
+    """领域表：两层领域体系（field=arXiv 学科分类，topic=自建研究方向）"""
+    __tablename__ = "domains"
+    __table_args__ = (
+        UniqueConstraint("name", name="uk_domains_name"),
+        Index("idx_domains_level", "level"),
+        Index("idx_domains_parent", "parent_id"),
+        TABLE_KW,
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    parent_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    level: Mapped[str] = mapped_column(Enum("field", "topic"), nullable=False,
+                                       server_default=text("'topic'"))
+    keywords: Mapped[list] = mapped_column(JSON, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                 server_default=TS_CREATED)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                 server_default=TS_UPDATED)
+
+
+class PaperDomain(Base):
+    """文献-领域相关性表：一篇文献可属多个领域，主键 (paper_id, domain_id)"""
+    __tablename__ = "paper_domains"
+    __table_args__ = (
+        Index("idx_pd_domain", "domain_id"),
+        TABLE_KW,
+    )
+
+    paper_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("papers.id", name="fk_pd_paper", ondelete="CASCADE"),
+        primary_key=True)
+    domain_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("domains.id", name="fk_pd_domain", ondelete="CASCADE"),
+        primary_key=True)
+    score: Mapped[float] = mapped_column(Double, nullable=False, server_default=text("0"))
+    rank: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    method_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    computed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                  server_default=TS_CREATED)
+
+
+class QaMemory(Base):
+    """问答记忆表：已完成问答的问句/要点/答案摘要，供后续提问做历史召回（跨重启保留）"""
+    __tablename__ = "qa_memories"
+    __table_args__ = (Index("idx_qa_memories_user", "user_id", "created_at"), TABLE_KW)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    session_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    answer: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT, "mysql"), nullable=False)
+    points: Mapped[list] = mapped_column(JSON, nullable=False)
+    # 答案引用过的库内论文 ID：记忆召回时还原成真实论文证据（可被引用统计）
+    paper_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False,
+                                                 server_default=TS_CREATED)

@@ -7,7 +7,8 @@ from app.config import settings
 from sources.base import PaperRecord, SourceAdapter, fetch_with_backoff
 
 API_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
-FIELDS = "title,authors,abstract,year,publicationDate,externalIds,venue,url"
+FIELDS = ("title,authors,abstract,year,publicationDate,externalIds,venue,url,"
+          "fieldsOfStudy,s2FieldsOfStudy")
 
 
 class SemanticScholarAdapter(SourceAdapter):
@@ -58,7 +59,9 @@ class SemanticScholarAdapter(SourceAdapter):
                 journal=(p.get("venue") or "").strip(),
                 published_at=pub_date,
                 url=p.get("url") or "",
-                raw_meta={"paperId": p.get("paperId")},
+                raw_meta={"paperId": p.get("paperId"),
+                          "fieldsOfStudy": p.get("fieldsOfStudy") or [],
+                          "s2FieldsOfStudy": p.get("s2FieldsOfStudy") or []},
             ))
         return records
 
