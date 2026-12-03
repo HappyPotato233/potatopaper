@@ -258,6 +258,52 @@ def test_sanitize_web_keywords_strips_noise_and_years():
     assert all(len(t.split()) <= retriever.WEB_KEYWORD_MAX_WORDS for t in out)
 
 
+# ---------- 跨子查询库证据融合（查询分解方案 §2.3–2.5） ----------
+
+def _pool(ids):
+    return {str(i): {"id": str(i), "title": f"论文{i}"} for i in ids}
+
+
+def test_fuse_library_evidence_orders_by_rrf():
+    """多组子查询名次 → RRF 累加：两组都靠前的优先，仅单组出现的排后"""
+    out = retriever.fuse_library_evidence(
+        [["1", "2", "3"], ["3", "2", "4"]], _pool([1, 2, 3, 4]), limit=4)
+
+    assert [e["id"] for e in out] == ["3", "2", "1", "4"]
+
+
+def test_fuse_library_evidence_truncates_to_limit():
+    """融合后按档位统一截断（deep=12 / normal=8），不把全部候选塞给 LLM"""
+    ids = list(range(1, 21))
+    out = retriever.fuse_library_evidence([[str(i) for i in ids]], _pool(ids), limit=12)
+
+    assert len(out) == 12
+    assert retriever.evidence_limit("normal") == 8
+    assert retriever.evidence_limit("deep") == 12
+    assert retriever.evidence_limit("quick") == 8
+
+
+def test_fuse_library_evidence_dedupes_by_normalized_title():
+    """同一论文多路重复命中 → 按标题归一化只保留首条"""
+    pool = {"1": {"id": "1", "title": "Graph RAG: A Survey"},
+            "2": {"id": "2", "title": "graph rag - a survey "}}
+    out = retriever.fuse_library_evidence([["1"], ["2"]], pool, limit=8)
+
+    assert [e["id"] for e in out] == ["1"]
+
+
+def test_fuse_library_evidence_prioritizes_gap_seed():
+    """§2.6：缺口补检的 top2 优先占位，其余名额再按全局 RRF 填充"""
+    main = ["1", "2", "3", "4", "5"]
+    gap = ["9", "8"]
+    out = retriever.fuse_library_evidence(
+        [main, gap], _pool([1, 2, 3, 4, 5, 8, 9]), limit=4,
+        seed_lists=[gap], seed_per_list=2)
+
+    assert [e["id"] for e in out[:2]] == ["9", "8"]
+    assert len(out) == 4
+
+
 def test_sanitize_web_keywords_splits_long_phrase_to_bigrams():
     """Q9 形态：>3 词长短语拆成相邻二元组（真实搭配才有命中可能）"""
     out = retriever.sanitize_web_keywords(["membership inference attack defense"])
@@ -387,3 +433,105 @@ def test_apply_filters_scopes_to_subscription():
     assert "s.user_id = %s" in sql
     assert "sp.subscription_id = %s" in sql
     assert params == [1, 2, 1]
+
+
+# ---------- 来源白名单：非法来源值丢弃，不生成零命中的 IN (...) ----------
+
+def test_normalize_library_sources_whitelist():
+    """大小写/别名归一化，未知值（journal/preprint）丢弃并去重"""
+    assert retriever.normalize_library_sources(["arxiv", "SemanticScholar"]) == \
+        ["arXiv", "Semantic Scholar"]
+    assert retriever.normalize_library_sources(["journal", "preprint", "会议"]) == []
+    assert retriever.normalize_library_sources(["arXiv", "arxiv", "S2"]) == \
+        ["arXiv", "Semantic Scholar"]
+    assert retriever.normalize_library_sources(None) == []
+
+
+def test_apply_filters_drops_unknown_sources():
+    """非法来源不生成 source IN 条件（等价于不限来源），合法来源仍下推"""
+    where: list[str] = []
+    params: list = []
+    retriever._apply_filters(where, params, {"sources": ["journal", "preprint"]}, user_id=1)
+    assert not any("source IN" in w for w in where)
+
+    where, params = [], []
+    retriever._apply_filters(where, params, {"sources": ["arxiv"]}, user_id=1)
+    assert any("source IN (%s)" in w for w in where)
+    assert "arXiv" in params
+
+
+# ---------- PRF 查询扩展：默认关闭，开启后头部文档抽词二次召回 ----------
+
+def test_prf_terms_filters_and_ranks():
+    """扩展词：剔除已有词与停用词，只在 ≥2 篇文档出现的词入选"""
+    docs = [
+        {"title": "Context compression for RAG", "abstract": "latency cost compression"},
+        {"title": "Compression and latency", "abstract": "cost reduction on retrieval"},
+        {"title": "Unrelated survey", "abstract": "graph retrieval"},
+    ]
+
+    terms = retriever.prf_terms(docs, ["compression"], limit=3)
+
+    assert "compression" not in terms           # 查询已有词不再扩展
+    assert "the" not in terms and "and" not in terms
+    assert "latency" in terms and "cost" in terms
+
+
+def test_prf_terms_requires_two_docs():
+    """只在单篇出现的词不作扩展（避免偶然词导致漂移）"""
+    docs = [{"title": "alpha beta", "abstract": ""}, {"title": "gamma", "abstract": ""}]
+
+    assert retriever.prf_terms(docs, []) == []
+
+
+def test_prf_enabled_env_switch(monkeypatch):
+    """开关语义：缺省关闭，LITRADAR_PRF=1 开启"""
+    monkeypatch.delenv("LITRADAR_PRF", raising=False)
+    assert retriever._prf_enabled() is False
+    monkeypatch.setenv("LITRADAR_PRF", "1")
+    assert retriever._prf_enabled() is True
+
+
+def test_search_library_prf_fuses_second_pass(monkeypatch):
+    """开启 PRF：同一查询检索两次，融合后两路都命中的文献排最前"""
+    monkeypatch.setenv("LITRADAR_PRF", "1")
+    calls: list[list[str]] = []
+
+    def fake_rank(struct, top_k, user_id=None, vector_weight=1.0):
+        calls.append(list(struct.get("keywords") or []))
+        if len(calls) == 1:
+            return [{"id": i, "title": f"t{i}", "abstract": "latency cost"} for i in (1, 2, 3)]
+        return [{"id": 3, "title": "t3", "abstract": ""}, {"id": 4, "title": "t4", "abstract": ""}]
+
+    monkeypatch.setattr(retriever, "_rank_keywords", fake_rank)
+    monkeypatch.setattr(retriever, "enhance_meta", lambda rows: rows)
+    monkeypatch.setattr(retriever, "_to_evidence",
+                        lambda r, origin="library": {"id": r["id"], "title": r["title"]})
+
+    ev = retriever.search_library({"keywords": ["compression"], "filters": {}},
+                                  top_k=5, user_id=1)
+
+    assert len(calls) == 2
+    assert "latency" in calls[1] or "cost" in calls[1]   # 二轮带上了扩展词
+    assert ev[0]["id"] == 3                              # 两路都命中的排最前
+
+
+# ---------- 记忆召回：引用过的库内论文要能还原成可引用证据 ----------
+
+def test_search_memory_expands_cited_papers():
+    """记忆里引用过的论文还原为 origin=library 证据；英文工具词不挡中文记忆召回"""
+    records = [{
+        "session_id": "s1",
+        "query": "投毒攻击有哪些代表性工作",
+        "answer": "ToxicRAG 研究了投毒攻击。",
+        "points": ["投毒攻击"],
+        "paper_ids": [41],
+        "papers": [{"id": "41", "title": "ToxicRAG", "abstract": "poisoning",
+                    "source": "arXiv", "url": "", "published_at": "2024-01-01",
+                    "authors": []}],
+    }]
+
+    ev = retriever.search_memory(records, "上文提到的投毒攻击", keywords=["poisoning"])
+
+    assert any(e["id"] == "41" and e["origin"] == "library" for e in ev)
+    assert any(e["origin"] == "memory" for e in ev)

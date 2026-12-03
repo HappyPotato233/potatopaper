@@ -31,14 +31,16 @@ def _struct(query: str, keywords, year_from, year_to, sources, cats) -> dict:
 @mcp.tool()
 async def library_search(keywords: list[str], query: str = "", year_from: str = "",
                          year_to: str = "", sources: list[str] | None = None,
-                         cats: list[str] | None = None, user_id: int | None = None) -> str:
+                         cats: list[str] | None = None, top_k: int | None = None,
+                         user_id: int | None = None) -> str:
     """库内检索：词法路（FULLTEXT/LIKE）+ 向量路（bge）双路召回 → RRF 融合（复用 retriever.search_library）
 
     阻塞调用经线程池 offload：bge/torch 模型加载会长时间占用线程，若直接在事件循环内执行会卡死 stdio 读写。
     """
     struct = _struct(query, keywords, year_from, year_to, sources, cats)
+    depth = top_k or retriever_mod.LIBRARY_TOP_K
     evidence = await anyio.to_thread.run_sync(
-        lambda: retriever_mod.search_library(struct, user_id=user_id))
+        lambda: retriever_mod.search_library(struct, top_k=depth, user_id=user_id))
     return json.dumps(evidence, ensure_ascii=False)
 
 

@@ -43,6 +43,24 @@ def test_merge_struct_keeps_rewrite_and_tool_keywords_separate():
     assert merged["tool_keywords"] == ["tool", "word"]
 
 
+def test_merged_params_prefers_tool_keywords():
+    """MCP 入参优先工具词：改写词回退成中文时，仍把规划的英文词传给检索子进程"""
+    ctx = _ctx(query_struct={"keywords": ["投毒", "毒攻"], "filters": {}})
+
+    params = tools._merged_params({"keywords": ["poisoning attack", "backdoor"]}, ctx)
+
+    assert params["keywords"] == ["poisoning attack", "backdoor"]
+
+
+def test_merge_struct_drops_unknown_sources():
+    """来源白名单：journal/preprint 等非法值丢弃（清空即不限来源），合法值归一化"""
+    merged = tools._merge_struct(
+        {"keywords": ["a"]}, {"sources": ["journal", "preprint", "arxiv"]})
+
+    assert merged["filters"]["sources"] == ["arXiv"]
+    assert tools._merge_struct({}, {"sources": ["journal"]})["filters"]["sources"] == []
+
+
 def test_library_search_via_mcp(monkeypatch):
     """library_search 走 MCP：user_id / 过滤条件显式入参，brief 与进程内口径逐字一致"""
     box = _capture_call(monkeypatch, [{"id": 1, "title": "t"}])
@@ -81,7 +99,7 @@ def test_mcp_failure_falls_back(monkeypatch):
     """MCP 返回 None（不可用/失败）→ 回落进程内实现，链路不中断"""
     _capture_call(monkeypatch, None)
     monkeypatch.setattr(retriever_mod, "search_library",
-                        lambda struct, user_id=None: [{"id": 9}])
+                        lambda struct, top_k=None, user_id=None: [{"id": 9}])
 
     res = tools.execute("library_search", {}, _ctx(user_id=3))
 
@@ -94,7 +112,7 @@ def test_disabled_uses_inprocess(monkeypatch):
     monkeypatch.setenv("LITRADAR_MCP_ENABLED", "0")
     box = _capture_call(monkeypatch, [{"id": 1}])
     monkeypatch.setattr(retriever_mod, "search_library",
-                        lambda struct, user_id=None: [{"id": 2}])
+                        lambda struct, top_k=None, user_id=None: [{"id": 2}])
 
     res = tools.execute("library_search", {}, _ctx())
 
@@ -116,3 +134,19 @@ def test_inprocess_only_tools_never_mcp(monkeypatch):
     """仅 3 个无状态工具走 MCP；memory_search 等永不走 MCP"""
     assert set(tools._MCP_TOOLS) == {"library_search", "web_search", "rewrite_query"}
     assert "memory_search" not in tools._MCP_TOOLS
+
+
+def test_library_search_depth_by_complexity(monkeypatch):
+    """normal/deep 单次候选深度 20，quick/回退保持默认 8（查询分解方案 §2.3）"""
+    assert tools._library_top_k({"complexity": "normal"}) == retriever_mod.LIBRARY_DEPTH == 20
+    assert tools._library_top_k({"complexity": "deep"}) == 20
+    assert tools._library_top_k({"complexity": "quick"}) == retriever_mod.LIBRARY_TOP_K == 8
+    assert tools._library_top_k({}) == 8
+
+    seen: list[int] = []
+    monkeypatch.setenv("LITRADAR_MCP_ENABLED", "0")
+    monkeypatch.setattr(retriever_mod, "search_library",
+                        lambda struct, top_k=None, user_id=None: seen.append(top_k) or [])
+    tools.execute("library_search", {}, _ctx(complexity="deep"))
+
+    assert seen == [20]

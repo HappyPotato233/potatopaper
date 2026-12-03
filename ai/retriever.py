@@ -20,7 +20,12 @@ from sources.base import normalize_title
 # 各路证据上限（token 边界控制，AI 方案 §2.3）
 LIBRARY_TOP_K = 8
 WEB_TOP_K = 6
-MEMORY_TOP_K = 3
+MEMORY_TOP_K = 8                   # 记忆证据条数：引用论文还原后需容纳多篇 + 摘要
+# 跨子查询 RRF 口径（查询分解方案 §2.3–2.5）：
+#   normal/deep 单次 library_search 的候选深度放到 20（只扩召回池，不是最终证据数）；
+#   多组子查询结果 RRF 融合后，按档位统一截断（quick/normal 8、deep 12）。
+LIBRARY_DEPTH = 20
+EVIDENCE_LIMIT = {"quick": LIBRARY_TOP_K, "normal": LIBRARY_TOP_K, "deep": 12}
 # 问「有哪些/包含/组成/因素」的问句：向量路改用关键词串（整句语义偏泛，实测更差）
 _KEYWORD_DENSE_MARKERS = ("有哪些", "哪些", "包含", "组成", "因素")
 ABSTRACT_SNIPPET = 400  # 证据切片摘要截断长度
@@ -28,6 +33,77 @@ ABSTRACT_SNIPPET = 400  # 证据切片摘要截断长度
 # 只截候选池上限、不按 FULLTEXT 名次预截断，避免中段相关文献在融合前就被丢掉
 LIBRARY_CANDIDATES = 500
 VECTOR_CANDIDATES = 500  # 向量路候选范围上限（同一放宽链 + 同一用户隔离）
+# 库内来源白名单：papers.source 实际只有这两个值（万方已挂起）。
+# Planner 常把期刊类型词（journal / preprint / conference / 期刊）当来源填参，
+# 直接下推 source IN (...) 必然 0 条并触发空转；此处统一归一化，非白名单值静默丢弃。
+LIBRARY_SOURCES = ("arXiv", "Semantic Scholar")
+_SOURCE_ALIASES = {s.lower(): s for s in LIBRARY_SOURCES}
+_SOURCE_ALIASES.update({"semanticscholar": "Semantic Scholar", "s2": "Semantic Scholar"})
+
+
+def normalize_library_sources(raw) -> list[str]:
+    """来源值归一化到库内白名单（大小写/别名兼容，未知值丢弃、去重）
+
+    丢弃后为空表示「不限来源」，检索层不会生成 source IN (...) 条件。
+    """
+    out: list[str] = []
+    for item in raw or []:
+        if not isinstance(item, str):
+            continue
+        key = " ".join(item.strip().lower().split())
+        src = _SOURCE_ALIASES.get(key)
+        if src and src not in out:
+            out.append(src)
+    return out
+
+
+# PRF（伪相关反馈）查询扩展：默认关闭（LITRADAR_PRF=1 开启）。
+# 假设首轮前 N 篇“大概率相关”，从标题/摘要抽高区分度词再召回一次，两路按 RRF 加权融合。
+# 纯本地统计、不调 LLM，只多一次库检索，符合「提精度、少 token」的目标。
+PRF_DOCS = 5          # 伪相关文档数
+PRF_MIN_DOCS = 3      # 首轮命中少于此数不扩展（信号不足，易漂移）
+PRF_TERMS = 3         # 扩展词数
+PRF_MIN_DF = 2        # 扩展词至少要出现在 2 篇伪相关文档里
+PRF_WEIGHT = 0.5      # 扩展路在 RRF 里的权重（低于原始路，防止反客为主）
+_PRF_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{2,}")
+_PRF_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "can", "could", "may", "might", "our",
+    "their", "its", "these", "those", "such", "than", "into", "using", "used",
+    "use", "based", "also", "however", "which", "while", "when", "where", "how",
+    "what", "all", "any", "both", "each", "more", "most", "other", "some", "only",
+    "results", "approach", "method", "methods", "paper", "study", "propose",
+}
+
+
+def _prf_enabled() -> bool:
+    """PRF 开关（默认关闭，评测用 LITRADAR_PRF=1 打开做对照）"""
+    return os.getenv("LITRADAR_PRF", "0") == "1"
+
+
+def prf_terms(docs: list[dict], keywords: list[str], limit: int = PRF_TERMS) -> list[str]:
+    """从伪相关文档抽扩展词（纯本地统计，无 LLM）
+
+    只保留在 ≥2 篇伪相关文档出现的英文术语，剔除停用词 / 来源与年份噪声词 /
+    查询里已有的词；按文档频次降序取前 limit 个。返回小写词形。
+    """
+    existing: set[str] = set()
+    for kw in keywords or []:
+        existing.update(w.lower() for w in _PRF_TOKEN_RE.findall(str(kw)))
+    noise = set(_WEB_NOISE_WORDS) | _PRF_STOPWORDS
+    df: dict[str, int] = {}
+    for doc in (docs or [])[:PRF_DOCS]:
+        text = f"{doc.get('title') or ''} {doc.get('abstract') or ''}"
+        seen = {w.lower() for w in _PRF_TOKEN_RE.findall(text)}
+        for term in seen:
+            if term in existing or term in noise or _WEB_YEAR_RE.match(term):
+                continue
+            df[term] = df.get(term, 0) + 1
+    cands = [(t, n) for t, n in df.items() if n >= PRF_MIN_DF]
+    cands.sort(key=lambda item: (-item[1], item[0]))
+    return [t for t, _ in cands[:limit]]
+
+
 # 词法路选路阈值：库内篇数 ≤500 走 LIKE（子串命中更宽、无分词最小词长限制），
 # 超过 500 走 FULLTEXT（倒排索引，避免 LIKE 全表扫描）
 FULLTEXT_MIN_DOCS = 500
@@ -37,6 +113,20 @@ FULLTEXT_MIN_DOCS = 500
 def _vector_recall_enabled() -> bool:
     """向量路开关：置 0 可退回单路词法召回做对照"""
     return os.getenv("LITRADAR_VECTOR_RECALL", "1") != "0"
+
+
+def _domain_boost() -> float:
+    """方向领域软加权的 RRF 权重（默认 0=关闭，LITRADAR_DOMAIN_BOOST 可开启实验）
+
+    默认关闭的原因：方向路由已把候选缩到同一订阅，领域表在候选内覆盖率 95%+，
+    加成近似「人人有份」；受控 A/B 显示权重 0.3 下 top-k 命中集合完全不变，
+    权重 ≥1 时反而把领域分高但与问句无关的文献顶到前面。领域表保留作数据资产，
+    检索不再叠加这路无增益的加权。
+    """
+    try:
+        return float(os.getenv("LITRADAR_DOMAIN_BOOST", "0"))
+    except ValueError:
+        return 0.0
 
 
 def _rrf_k() -> int:
@@ -71,9 +161,42 @@ def search_library(query_struct: dict, top_k: int = LIBRARY_TOP_K,
         ranked = _fuse_keyword_sets(ranked, _rank_keywords(alt_struct, top_k, user_id,
                                                            vector_weight))
 
+    # PRF 二次召回（默认关闭）：首轮头部文档抽扩展词 → 再召回一次 → 加权 RRF
+    if _prf_enabled() and len(ranked) >= PRF_MIN_DOCS:
+        try:
+            ranked = _apply_prf(query_struct, ranked, top_k, user_id, vector_weight)
+        except Exception as e:
+            print(f"[retriever] PRF 扩展失败，沿用首轮结果: {e}", file=sys.stderr)
+
     # 元数据增强（零 LLM）→ 统一证据结构
     ranked = enhance_meta(ranked[:top_k])
     return [_to_evidence(r, origin="library") for r in ranked]
+
+
+def _apply_prf(query_struct: dict, ranked: list[dict], top_k: int,
+               user_id: int | None, vector_weight: float) -> list[dict]:
+    """PRF：用首轮头部文档的扩展词再检索一次，与首轮按名次加权融合
+
+    扩展路权重固定 PRF_WEIGHT（<1），保证原查询的排序不被反馈词反客为主。
+    扩展词为空或二轮零命中时原样返回首轮结果。
+    """
+    keywords = _lexical_keywords(query_struct)
+    extra = prf_terms(ranked, keywords)
+    if not extra:
+        return ranked
+    prf_struct = {**query_struct,
+                  "keywords": list(dict.fromkeys([*keywords, *extra])),
+                  "tool_keywords": [], "derived_keywords": [], "alt_keywords": []}
+    ranked_prf = _rank_keywords(prf_struct, top_k, user_id, vector_weight)
+    if not ranked_prf:
+        return ranked
+    pool: dict[str, dict] = {}
+    for row in [*ranked, *ranked_prf]:
+        pool.setdefault(str(row["id"]), row)
+    fused = rerank_mod.rrf_fuse([[str(r["id"]) for r in ranked],
+                                 [str(r["id"]) for r in ranked_prf]],
+                                k=_rrf_k(), weights=[1.0, PRF_WEIGHT])
+    return [pool[i] for i in fused if i in pool]
 
 
 def _terms_in_library(terms: list[str], user_id: int | None = None) -> set[str]:
@@ -160,9 +283,25 @@ def _fuse_keyword_sets(ranked_a: list[dict], ranked_b: list[dict]) -> list[dict]
     return [pool[i] for i in fused if i in pool]
 
 
+def _domain_rank_list(row_lists: list[list[dict]], filters: dict) -> list[str]:
+    """方向领域软加权的第三路名次：按 filters.subscription_id 命中的领域排序候选文献"""
+    sub_id = (filters or {}).get("subscription_id")
+    if not sub_id:
+        return []
+    try:
+        ids = list(dict.fromkeys(str(r["id"]) for rows in row_lists for r in rows))
+        from ai.domain_score import direction_paper_ranking
+        return [str(x) for x in direction_paper_ranking(int(sub_id), [int(i) for i in ids])]
+    except Exception:
+        return []
+
+
 def _fuse_vector(query_struct: dict, filters: dict, ranked_lex: list[dict], top_k: int,
                  user_id: int | None, vector_weight: float = 1.0) -> list[dict]:
-    """向量路召回 + RRF 融合：两路名次融合后返回；vector_weight 放大向量路名次贡献"""
+    """向量路召回 + RRF 融合：两路名次融合后返回；vector_weight 放大向量路名次贡献
+
+    命中方向时叠加第三路（领域相关度）小幅软加权，不改变候选集合。
+    """
     if not _vector_recall_enabled() or not vector_mod.available():
         return ranked_lex[:top_k]
     rows_dense = _scope_rows(filters, user_id=user_id)
@@ -172,9 +311,15 @@ def _fuse_vector(query_struct: dict, filters: dict, ranked_lex: list[dict], top_
     pool: dict[str, dict] = {}
     for row in [*ranked_lex, *rows_dense]:
         pool.setdefault(str(row["id"]), row)
-    fused = rerank_mod.rrf_fuse([[str(r["id"]) for r in ranked_lex],
-                                 [str(r["id"]) for r in ranked_dense]], k=_rrf_k(),
-                                weights=[1.0, float(vector_weight)])
+    lists = [[str(r["id"]) for r in ranked_lex], [str(r["id"]) for r in ranked_dense]]
+    weights = [1.0, float(vector_weight)]
+    boost = _domain_boost()
+    if boost > 0:
+        domain_rank = _domain_rank_list([ranked_lex, ranked_dense], filters)
+        if domain_rank:
+            lists.append(domain_rank)
+            weights.append(boost)
+    fused = rerank_mod.rrf_fuse(lists, k=_rrf_k(), weights=weights)
     return [pool[i] for i in fused if i in pool]
 
 
@@ -355,11 +500,10 @@ def _apply_filters(where: list[str], params: list, filters: dict,
     if filters.get("year_to"):
         where.append("YEAR(published_at) <= %s")
         params.append(int(filters["year_to"]))
-    if filters.get("sources"):
-        srcs = [s for s in filters["sources"] if s]
-        if srcs:
-            where.append("source IN (%s)" % ",".join(["%s"] * len(srcs)))
-            params.extend(srcs)
+    srcs = normalize_library_sources(filters.get("sources"))
+    if srcs:
+        where.append("source IN (%s)" % ",".join(["%s"] * len(srcs)))
+        params.extend(srcs)
 
 
 # ---------- ② 实时网络检索（外部数据源实时拉取） ----------
@@ -442,27 +586,50 @@ def search_web(query_struct: dict, top_k: int = WEB_TOP_K) -> list[dict]:
 
 def search_memory(memory_records: list[dict], query: str,
                   keywords: list[str] | None = None, top_k: int = MEMORY_TOP_K) -> list[dict]:
-    """从用户历史会话中按关键词重叠度召回相关问答（无 LLM，确定性打分）"""
+    """从历史会话召回相关问答：关键词重叠打分，并把引用过的库内论文还原成真实证据
+
+    - 关键词取「改写词 ∪ 原问句规则词」：改写词可能是英文、历史记忆是中文，
+      只用改写词会零重叠漏召回。
+    - 每条记忆先输出其引用过的库内论文（origin=library，可被引用统计），
+      再附一条记忆摘要供 LLM 理解上下文。
+    """
     if not memory_records:
         return []
-    kws = set(keywords or extract_keywords(query))
+    kws = {str(k).lower() for k in (keywords or []) if str(k).strip()}
+    kws |= {str(k).lower() for k in extract_keywords(query)}
     if not kws:
         return []
     scored = []
     for rec in memory_records:
-        text = f"{rec.get('query', '')} {' '.join(rec.get('points') or [])} {rec.get('answer', '')}"
+        text = (f"{rec.get('query', '')} {' '.join(rec.get('points') or [])} "
+                f"{rec.get('answer', '')}").lower()
         hits = sum(1 for k in kws if k in text)
         if hits > 0:
             scored.append((hits, rec))
     scored.sort(key=lambda x: -x[0])
-    return [{
-        "id": f"memory-{rec.get('session_id', '')}",
-        "title": rec.get("query", "")[:80],
-        "abstract": (rec.get("answer") or "")[:ABSTRACT_SNIPPET],
-        "source": "会话记忆", "url": "", "published_at": "",
-        "authors": [], "origin": "memory",
-        "score": hits / max(len(kws), 1),
-    } for hits, rec in scored[:top_k]]
+
+    out: list[dict] = []
+    seen_papers: set[str] = set()
+    for hits, rec in scored:
+        score = hits / max(len(kws), 1)
+        for paper in rec.get("papers") or []:
+            pid = str(paper.get("id", ""))
+            if not pid or pid in seen_papers:
+                continue
+            seen_papers.add(pid)
+            ev = dict(paper)
+            ev.update({"origin": "library", "via": "memory", "score": score})
+            out.append(ev)
+        out.append({
+            "id": f"memory-{rec.get('session_id', '')}",
+            "title": rec.get("query", "")[:80],
+            "abstract": (rec.get("answer") or "")[:ABSTRACT_SNIPPET],
+            "source": "会话记忆", "url": "", "published_at": "",
+            "authors": [], "origin": "memory", "score": score,
+        })
+        if len(out) >= top_k:
+            break
+    return out[:top_k]
 
 
 # ---------- 证据汇总（去重 + 排序，对齐 §2.4「三路证据汇总」） ----------
@@ -479,6 +646,67 @@ def merge_evidence(*evidence_lists: list[dict]) -> list[dict]:
             seen.add(key)
             merged.append(ev)
     return merged
+
+
+def evidence_limit(complexity: str | None) -> int:
+    """档位 → 库内证据最终上限（quick/normal 8、deep 12；未知档位回落 normal）"""
+    return EVIDENCE_LIMIT.get(complexity or "", LIBRARY_TOP_K)
+
+
+def fuse_library_evidence(rank_lists: list[list[str]], pool: dict[str, dict],
+                          limit: int, seed_lists: list[list[str]] | None = None,
+                          seed_per_list: int = 3) -> list[dict]:
+    """跨子查询库证据融合（查询分解方案 §2.3–2.5，缺口补检见 §2.6）
+
+    多次 library_search 各自的有序 id 列表 → RRF 名次融合 → 标题归一化去重 → 按档位截断。
+    只作用于库检索；网络/记忆证据不入本候选池。
+
+    缺口/概念组（seed_lists）按名次轮转优先占位（每组第 1 名 → 每组第 2 名 ……
+    最多 seed_per_list 轮）：补检只针对缺失概念，若仍按全局 RRF 稀释，
+    补到的证据会被通用文献挤出（方案 1.4 的已知局限），补检即失去意义。
+
+    :param rank_lists: 每次检索的命中 id 有序列表（名次从 1 起）
+    :param pool: id → 证据 dict（多次检索结果池，同 id 后者覆盖前者）
+    :param limit: 最终库证据条数上限
+    :param seed_lists: 缺口/facet 组的命中 id 有序列表（按名次轮转优先占位）
+    :param seed_per_list: 每组参与轮转占位的最大名次深度
+    """
+    if limit <= 0 or not rank_lists:
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+
+    def take(pid) -> bool:
+        ev = pool.get(str(pid))
+        if not ev:
+            return False
+        key = normalize_title(ev.get("title", ""))
+        if not key or key in seen:
+            return False
+        seen.add(key)
+        out.append(ev)
+        return True
+
+    # ① facet 组按名次轮转占位：先每组第 1 名，再每组第 2 名……
+    # 这样每个概念都能拿到保底名额，不会因某一组头部更多而挤掉其它组。
+    for rank in range(seed_per_list):
+        for lst in seed_lists or []:
+            if len(out) >= limit:
+                break
+            if rank < len(lst):
+                take(lst[rank])
+        if len(out) >= limit:
+            break
+
+    # ② 其余名额按全局 RRF 顺序填充
+    if len(out) < limit:
+        fused = rerank_mod.rrf_fuse(
+            [[str(pid) for pid in lst] for lst in rank_lists], k=_rrf_k())
+        for pid in fused:
+            if len(out) >= limit:
+                break
+            take(pid)
+    return out
 
 
 # ---------- 工具 ----------

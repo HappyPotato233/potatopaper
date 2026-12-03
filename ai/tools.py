@@ -86,7 +86,8 @@ def _mcp_params(name: str, args: dict, ctx: dict) -> dict | None:
         user_id = ctx.get("user_id")
         if not user_id:
             return None
-        return {"user_id": user_id, **_merged_params(args, ctx)}
+        return {"user_id": user_id, "top_k": _library_top_k(ctx),
+                **_merged_params(args, ctx)}
     if name == "web_search":
         return _merged_params(args, ctx)
     # rewrite_query
@@ -98,7 +99,9 @@ def _merged_params(args: dict, ctx: dict) -> dict:
     """合并后的检索条件 → MCP 显式入参（filters 四字段 + query 全传，避免关键词为空时行为漂移）"""
     merged = _merge_struct(ctx.get("query_struct") or {}, args)
     filters = merged.get("filters") or {}
-    return {"keywords": merged.get("keywords") or [],
+    # 词法路优先工具词（与进程内 _lexical_keywords 的 tool 口径一致）：
+    # 改写失败回退中文规则词时，若把 keywords 传过去会导致英文库 LIKE 全落空
+    return {"keywords": merged.get("tool_keywords") or merged.get("keywords") or [],
             "query": merged.get("query") or "",
             "year_from": filters.get("year_from", ""),
             "year_to": filters.get("year_to", ""),
@@ -119,13 +122,20 @@ def _mcp_result(name: str, ctx: dict, data) -> dict:
 
 # ---------- library_search：库内检索（user_id 隔离） ----------
 
+def _library_top_k(ctx: dict) -> int:
+    """单次库检索候选深度：normal/deep 用 20，quick/回退保持默认 8（查询分解方案 §2.3）"""
+    if ctx.get("complexity") in ("normal", "deep"):
+        return retriever_mod.LIBRARY_DEPTH
+    return retriever_mod.LIBRARY_TOP_K
+
+
 def _library_search(args: dict, ctx: dict) -> dict:
     user_id = ctx.get("user_id")
     if not user_id:
         # 权限校验（§5.1.2）：必须携带 user_id，越权返回空
         return _fail("越权：缺少 user_id，拒绝检索")
     struct = _merge_struct(ctx.get("query_struct") or {}, args)
-    evidence = retriever_mod.search_library(struct, user_id=user_id)
+    evidence = retriever_mod.search_library(struct, top_k=_library_top_k(ctx), user_id=user_id)
     return _ok(f"命中 {len(evidence)} 篇（user_id={user_id} 隔离）", evidence)
 
 
@@ -214,6 +224,8 @@ def _merge_struct(struct: dict, args: dict) -> dict:
         if args.get(key):
             filters[key] = str(args[key])
     if args.get("sources"):
-        filters["sources"] = [s for s in args["sources"] if s]
+        # 来源白名单：Planner 常把 journal / preprint 之类的期刊类型词当来源，
+        # 非法值直接丢弃（清空即「不限来源」），避免下推成 source IN (...) 零命中
+        filters["sources"] = retriever_mod.normalize_library_sources(args["sources"])
     merged["filters"] = filters
     return merged
